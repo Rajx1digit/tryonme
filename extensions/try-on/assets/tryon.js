@@ -240,6 +240,11 @@
     var dx = -ay;
     var dy = ax;
 
+    function earAlpha(near, far) {
+      var ratio = near / Math.max(far, 1);
+      return Math.min(1, Math.max(0, (ratio - 0.45) / 0.25));
+    }
+
     function lobe(edge, jaw, outwardSign, key) {
       // Earlobe sits a little below the jaw corner near the ear and slightly outside the face edge.
       var base = lerp(edge, jaw, 0.62);
@@ -261,8 +266,9 @@
       faceWidth: faceWidth,
       lobeA: lobe(edgeA, P(LM.jawA), -1, "lobeA"),
       lobeB: lobe(edgeB, P(LM.jawB), 1, "lobeB"),
-      showA: sideA / Math.max(sideB, 1) > 0.33,
-      showB: sideB / Math.max(sideA, 1) > 0.33,
+      // Fade out the far-side earring as the head turns and that ear goes out of sight.
+      alphaA: smooth.value("alphaA", earAlpha(sideA, sideB)),
+      alphaB: smooth.value("alphaB", earAlpha(sideB, sideA)),
       chin: chin,
       faceHeight: faceHeight,
       jawA: P(LM.lowJawA),
@@ -674,8 +680,10 @@
     var size = this.itemSizePx(img, face.pxPerMm);
     // Drops hang with gravity, so they only follow part of the head tilt.
     var angle = face.roll * 0.35;
-    var drawOne = function (p, flip) {
+    var drawOne = function (p, flip, alpha) {
+      if (alpha < 0.05) return;
       ctx.save();
+      ctx.globalAlpha = alpha;
       ctx.translate(p.x, p.y);
       ctx.rotate(angle);
       if (flip) ctx.scale(-1, 1);
@@ -686,8 +694,8 @@
       ctx.drawImage(img, -size.w / 2, -size.w * 0.08, size.w, size.h);
       ctx.restore();
     };
-    if (face.showA) drawOne(face.lobeA, false);
-    if (face.showB) drawOne(face.lobeB, true);
+    drawOne(face.lobeA, false, face.alphaA);
+    drawOne(face.lobeB, true, face.alphaB);
   };
 
   TryOn.prototype.drawPendant = function (ctx, img, face, neck) {
