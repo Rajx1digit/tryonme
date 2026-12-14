@@ -16,7 +16,7 @@ const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 const MAX_OUTPUT_SIDE = 1200;
 
-export type JewelryType = "earring" | "pendant";
+export type JewelryType = "earring" | "pendant" | "ring";
 
 export interface CutoutResult {
   png: Buffer;

@@ -2,7 +2,8 @@
 
 export const TONES = ["white", "yellow", "rose"] as const;
 export type Tone = (typeof TONES)[number];
-export type TryOnType = "earring" | "pendant";
+export type TryOnType = "earring" | "pendant" | "ring";
+export const TRYON_TYPES: TryOnType[] = ["earring", "pendant", "ring"];
 
 export interface ToneImage {
   url: string;
@@ -17,7 +18,10 @@ export interface ToneImage {
 export interface TryOnConfig {
   version: 1;
   type: TryOnType;
-  /** Real width of one piece (one earring / the pendant) in millimetres. */
+  /**
+   * Real width of one piece in millimetres: one earring, the pendant, or for rings the
+   * outer width of the ring seen from the top (an average ring finger is about 17 mm wide).
+   */
   widthMm: number;
   /** Pendants only: how far below the neck the pendant hangs, in millimetres. */
   dropMm?: number;
@@ -29,16 +33,30 @@ export interface TryOnConfig {
 export const DEFAULT_WIDTH_MM: Record<TryOnType, number> = {
   earring: 10,
   pendant: 14,
+  ring: 20,
 };
 
 export function emptyConfig(type: TryOnType = "earring"): TryOnConfig {
   return { version: 1, type, widthMm: DEFAULT_WIDTH_MM[type], tones: {} };
 }
 
-/** Guess earring vs pendant from the product's type, tags and title. */
+/** Guess earring, pendant or ring from the product's type, tags and title. */
 export function guessType(text: string): TryOnType {
-  return /pendant|necklace|chain/i.test(text) ? "pendant" : "earring";
+  if (/pendant|necklace|chain/i.test(text)) return "pendant";
+  // \b keeps "earrings" from matching "ring".
+  if (/\b(rings?|bands?|solitaire|eternity)\b/i.test(text)) return "ring";
+  return "earring";
 }
+
+export function parseTryOnType(value: unknown): TryOnType {
+  return TRYON_TYPES.includes(value as TryOnType) ? (value as TryOnType) : "earring";
+}
+
+export const TYPE_LABEL: Record<TryOnType, string> = {
+  earring: "Earring",
+  pendant: "Pendant",
+  ring: "Ring",
+};
 
 /** Pick the starting tone for a variant's Material text (mirrors the storefront logic). */
 export function toneForMaterial(material: string, available: Tone[]): Tone | null {

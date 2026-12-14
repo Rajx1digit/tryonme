@@ -10,6 +10,7 @@ import {
   DEFAULT_WIDTH_MM,
   emptyConfig,
   guessType,
+  parseTryOnType,
   toneForMaterial,
   TONES,
   type Tone,
@@ -59,7 +60,7 @@ export const action = async ({ request, params }: ActionFunctionArgs): Promise<A
     return result;
   }
 
-  const type: TryOnType = form.get("type") === "pendant" ? "pendant" : "earring";
+  const type: TryOnType = parseTryOnType(form.get("type"));
   const config: TryOnConfig = product.config
     ? { ...product.config, tones: { ...product.config.tones } }
     : emptyConfig(type);
@@ -213,11 +214,16 @@ export default function ProductTryOn() {
               >
                 <option value="earring">Earrings (shown on both ears)</option>
                 <option value="pendant">Pendant / necklace</option>
+                <option value="ring">Ring / wedding band (shown on the ring finger)</option>
               </select>
             </label>
             <label style={field}>
               <span style={labelText}>
-                {type === "earring" ? "Width of one earring (mm)" : "Width of the pendant (mm)"}
+                {type === "earring"
+                  ? "Width of one earring (mm)"
+                  : type === "pendant"
+                    ? "Width of the pendant (mm)"
+                    : "Ring width seen from the top (mm)"}
               </span>
               <input
                 type="number"
@@ -228,7 +234,11 @@ export default function ProductTryOn() {
                 defaultValue={config?.widthMm ?? DEFAULT_WIDTH_MM[type]}
                 style={inputStyle}
               />
-              <span style={help}>The widest part, measured straight on. This sets the true size on the shopper.</span>
+              <span style={help}>
+                {type === "ring"
+                  ? "Outside width of the ring from side to side, seen from above (about 20 mm for most rings). The ring is sized to the shopper's finger."
+                  : "The widest part, measured straight on. This sets the true size on the shopper."}
+              </span>
             </label>
             {type === "pendant" && (
               <>
@@ -257,7 +267,9 @@ export default function ProductTryOn() {
 
         <s-section heading="Photos by metal tone">
           <s-paragraph>
-            Upload a front-facing photo for each tone you sell, or pick one of this product&apos;s photos.
+            {type === "ring"
+              ? "Upload a photo of the ring taken from straight above, looking down at the stone, with the band running left to right. Angled or side views will look wrong on the hand."
+              : "Upload a front-facing photo for each tone you sell, or pick one of this product\u2019s photos."}{" "}
             The background is removed automatically on save. Only the jewelry is kept; it is not
             redrawn or changed. Leave a tone empty if you don&apos;t offer it.
           </s-paragraph>

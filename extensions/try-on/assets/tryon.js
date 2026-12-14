@@ -1,6 +1,6 @@
 /*
  * Ouros Jewels "Try On Me"
- * Live camera / photo try-on for earrings and pendants.
+ * Live camera / photo try-on for earrings, pendants and rings.
  * Everything runs in the shopper's browser: no camera frame or photo leaves the device.
  */
 (function () {
@@ -15,7 +15,12 @@
   var CHAIN_COLOR = { white: "#e6e7ea", yellow: "#d9b24c", rose: "#d99a83" };
 
   var AVG_IRIS_DISTANCE_MM = 63; // average adult inter-pupil distance
-  var DEFAULT_SIZE_MM = { earring: 18, pendant: 14 };
+  var DEFAULT_SIZE_MM = { earring: 18, pendant: 14, ring: 20 };
+  var AVG_RING_FINGER_MM = 17; // average adult ring-finger width at the base
+  var TYPES = ["earring", "pendant", "ring"];
+
+  // Hand landmark indices (MediaPipe hand model).
+  var HAND = { middleMcp: 9, ringMcp: 13, ringPip: 14, pinkyMcp: 17 };
 
   // Face mesh landmark indices (MediaPipe canonical face model).
   var LM = {
@@ -187,13 +192,19 @@
           return make(Klass, modelUrl, extra, "CPU");
         });
       };
-      var face = withFallback(v.mod.FaceLandmarker, assets.faceModel, { numFaces: 1 });
+      var none = Promise.resolve(null);
+      var face =
+        type === "ring" ? none : withFallback(v.mod.FaceLandmarker, assets.faceModel, { numFaces: 1 });
       var pose =
         type === "pendant"
           ? withFallback(v.mod.PoseLandmarker, assets.poseModel, { numPoses: 1 })
-          : Promise.resolve(null);
-      return Promise.all([face, pose]).then(function (r) {
-        return { face: r[0], pose: r[1], mode: "VIDEO" };
+          : none;
+      var hand =
+        type === "ring"
+          ? withFallback(v.mod.HandLandmarker, assets.handModel, { numHands: 1 })
+          : none;
+      return Promise.all([face, pose, hand]).then(function (r) {
+        return { face: r[0], pose: r[1], hand: r[2], mode: "VIDEO" };
       });
     });
   }
@@ -201,8 +212,10 @@
   function setMode(detectors, mode) {
     if (detectors.mode === mode) return Promise.resolve();
     detectors.mode = mode;
-    var jobs = [detectors.face.setOptions({ runningMode: mode })];
-    if (detectors.pose) jobs.push(detectors.pose.setOptions({ runningMode: mode }));
+    var jobs = [];
+    ["face", "pose", "hand"].forEach(function (k) {
+      if (detectors[k]) jobs.push(detectors[k].setOptions({ runningMode: mode }));
+    });
     return Promise.all(jobs);
   }
 
@@ -312,13 +325,37 @@
     return { base: smooth.point("neck", base), halfWidth: smooth.value("neckHalf", halfWidth) };
   }
 
+  /**
+   * Where a ring sits on the ring finger: between the knuckle and the first finger joint,
+   * across the finger, sized to the finger's width.
+   */
+  function computeRingFinger(lms, w, h, smooth) {
+    var P = function (i) {
+      return toPx(lms[i], w, h);
+    };
+    var mcp = P(HAND.ringMcp);
+    var pip = P(HAND.ringPip);
+    // Knuckle spacing is close to finger width and stays steady when the finger bends.
+    var knuckleGap = (dist(P(HAND.middleMcp), mcp) + dist(mcp, P(HAND.pinkyMcp))) / 2;
+    var phalanx = dist(mcp, pip);
+    var fingerWidth = Math.max(knuckleGap * 0.85, phalanx * 0.36);
+    var len = Math.max(phalanx, 1);
+    // Smooth the direction as a vector so the angle never jumps at +/-180 degrees.
+    var dir = smooth.point("ringDir", { x: (pip.x - mcp.x) / len, y: (pip.y - mcp.y) / len });
+    return {
+      center: smooth.point("ringPos", lerp(mcp, pip, 0.5)),
+      angle: Math.atan2(dir.y, dir.x),
+      fingerWidth: smooth.value("ringWidth", fingerWidth),
+    };
+  }
+
   /* --------------------------------------------------------------- modal */
 
   function TryOn(root, data) {
     this.root = root;
     this.data = data;
     this.tryon = data.tryon || {};
-    this.type = this.tryon.type === "pendant" ? "pendant" : "earring";
+    this.type = TYPES.indexOf(this.tryon.type) >= 0 ? this.tryon.type : "earring";
     this.tones = availableTones(this.tryon);
     this.tone = toneForVariant(findVariant(data, currentVariantId(root, data)), this.tones);
     this.images = {};
@@ -416,10 +453,11 @@
         })
       : null;
 
-    var hint =
-      this.type === "earring"
-        ? "Face the camera and tuck your hair behind your ears."
-        : "Hold the camera a little further away so your neck and shoulders are visible.";
+    var hint = {
+      earring: "Face the camera and tuck your hair behind your ears.",
+      pendant: "Hold the camera a little further away so your neck and shoulders are visible.",
+      ring: "Hold up the back of your hand with your fingers spread. The ring goes on your ring finger.",
+    }[this.type];
 
     this.dialog = el(
       "div",
@@ -595,9 +633,11 @@
       if (this.canvas.width !== w) this.canvas.width = w;
       if (this.canvas.height !== h) this.canvas.height = h;
       var ts = performance.now();
-      var faceRes = this.detectors.face.detectForVideo(v, ts);
-      var poseRes = this.detectors.pose ? this.detectors.pose.detectForVideo(v, ts) : null;
-      this.draw(v, w, h, faceRes, poseRes, true);
+      var d = this.detectors;
+      var faceRes = d.face ? d.face.detectForVideo(v, ts) : null;
+      var poseRes = d.pose ? d.pose.detectForVideo(v, ts) : null;
+      var handRes = d.hand ? d.hand.detectForVideo(v, ts) : null;
+      this.draw(v, w, h, faceRes, poseRes, handRes, true);
     }
     requestAnimationFrame(function () {
       self.loop();
@@ -623,11 +663,20 @@
       })
       .then(function () {
         self.smooth.reset();
-        var faceRes = self.detectors.face.detect(self.photo);
-        var poseRes = self.detectors.pose ? self.detectors.pose.detect(self.photo) : null;
-        self.photoResults = { face: faceRes, pose: poseRes };
-        var found = faceRes && faceRes.faceLandmarks && faceRes.faceLandmarks.length;
-        self.setStatus(found ? "" : "We couldn't find a face in this photo. Try a front-facing photo.");
+        var d = self.detectors;
+        var faceRes = d.face ? d.face.detect(self.photo) : null;
+        var poseRes = d.pose ? d.pose.detect(self.photo) : null;
+        var handRes = d.hand ? d.hand.detect(self.photo) : null;
+        self.photoResults = { face: faceRes, pose: poseRes, hand: handRes };
+        var found =
+          self.type === "ring"
+            ? handRes && handRes.landmarks && handRes.landmarks.length
+            : faceRes && faceRes.faceLandmarks && faceRes.faceLandmarks.length;
+        var missing =
+          self.type === "ring"
+            ? "We couldn't find a hand in this photo. Try a photo of the back of your hand with fingers spread."
+            : "We couldn't find a face in this photo. Try a front-facing photo.";
+        self.setStatus(found ? "" : missing);
         self.renderPhoto();
       })
       .catch(function (err) {
@@ -644,10 +693,10 @@
     this.canvas.height = h;
     this.smooth.reset();
     var r = this.photoResults || {};
-    this.draw(this.photo, w, h, r.face, r.pose, false);
+    this.draw(this.photo, w, h, r.face, r.pose, r.hand, false);
   };
 
-  TryOn.prototype.draw = function (source, w, h, faceRes, poseRes, mirror) {
+  TryOn.prototype.draw = function (source, w, h, faceRes, poseRes, handRes, mirror) {
     var ctx = this.canvas.getContext("2d");
     ctx.save();
     ctx.clearRect(0, 0, w, h);
@@ -658,10 +707,18 @@
     }
     ctx.drawImage(source, 0, 0, w, h);
 
+    var img = this.loaded[this.tone];
+    if (this.type === "ring") {
+      var hands = handRes && handRes.landmarks;
+      if (img && hands && hands.length) this.drawRing(ctx, img, computeRingFinger(hands[0], w, h, this.smooth));
+      else if (!hands || !hands.length) this.smooth.reset();
+      ctx.restore();
+      return;
+    }
+
     var faces = faceRes && faceRes.faceLandmarks;
     var face = faces && faces.length ? computeFace(faces[0], w, h, this.smooth) : null;
     var poses = poseRes && poseRes.landmarks;
-    var img = this.loaded[this.tone];
 
     if (img && face) {
       if (this.type === "earring") this.drawEarrings(ctx, img, face);
@@ -696,6 +753,21 @@
     };
     drawOne(face.lobeA, false, face.alphaA);
     drawOne(face.lobeB, true, face.alphaB);
+  };
+
+  TryOn.prototype.drawRing = function (ctx, img, finger) {
+    var widthMm = Number(this.tryon.widthMm) || DEFAULT_SIZE_MM.ring;
+    var w = finger.fingerWidth * (widthMm / AVG_RING_FINGER_MM) * this.sizeScale;
+    var h = (w * img.naturalHeight) / img.naturalWidth;
+    ctx.save();
+    ctx.translate(finger.center.x, finger.center.y);
+    // The photo's band runs left to right, so turn it to lie across the finger.
+    ctx.rotate(finger.angle + Math.PI / 2);
+    ctx.shadowColor = "rgba(0,0,0,0.3)";
+    ctx.shadowBlur = w * 0.06;
+    ctx.shadowOffsetY = w * 0.02;
+    ctx.drawImage(img, -w / 2, -h / 2, w, h);
+    ctx.restore();
   };
 
   TryOn.prototype.drawPendant = function (ctx, img, face, neck) {

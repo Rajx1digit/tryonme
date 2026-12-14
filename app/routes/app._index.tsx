@@ -4,7 +4,7 @@ import { Form, Link, useLoaderData, useNavigation } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import { ensureDefinition, listProducts } from "../lib/tryon.server";
-import { TONES } from "../lib/tryon.shared";
+import { TONES, TYPE_LABEL } from "../lib/tryon.shared";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { admin } = await authenticate.admin(request);
@@ -32,7 +32,7 @@ export default function Index() {
     <s-page heading="Try On Me">
       <s-section heading="How it works">
         <s-paragraph>
-          Pick a product, choose earring or pendant, and upload up to three photos, one for each
+          Pick a product, choose earring, pendant or ring, and upload up to three photos, one for each
           metal tone (White, Yellow, Rose). The background is removed automatically. Shoppers see a
           Try On Me button on that product once the app block is added to your product template in
           the theme editor.
@@ -83,7 +83,7 @@ export default function Index() {
                   </div>
                   {tones.length ? (
                     <s-badge tone="success">
-                      {p.config?.type === "pendant" ? "Pendant" : "Earring"} ·{" "}
+                      {TYPE_LABEL[p.config?.type ?? "earring"] ?? "Earring"} ·{" "}
                       {tones.map((t) => toneLabel[t]).join(", ")}
                     </s-badge>
                   ) : (
