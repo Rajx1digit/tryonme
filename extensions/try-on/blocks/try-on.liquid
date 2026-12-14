@@ -1,5 +1,5 @@
 {%- liquid
-  assign tryon = product.metafields.ouros_tryon.config.value
+  assign tryon = product.metafields["$app:tryon"].config.value
   assign has_tones = false
   if tryon and tryon.tones
     if tryon.tones.white or tryon.tones.yellow or tryon.tones.rose

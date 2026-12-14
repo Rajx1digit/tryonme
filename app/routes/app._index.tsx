@@ -15,14 +15,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   await ensureDefinition(admin);
 
-  const terms = [
-    q ? `title:*${q.replace(/["\\*:()]/g, " ").trim()}*` : "",
-    onlyEnabled ? "metafields.ouros_tryon.config:*" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-  const { products, pageInfo } = await listProducts(admin, { query: terms || undefined, after });
-  return { products, pageInfo, q, onlyEnabled };
+  const terms = q ? `title:*${q.replace(/["\\*:()]/g, " ").trim()}*` : "";
+  const result = await listProducts(admin, { query: terms || undefined, after });
+  // Filter on this page of results (app-owned metafields can't be used in product search).
+  const products = onlyEnabled ? result.products.filter((p) => p.config) : result.products;
+  return { products, pageInfo: result.pageInfo, q, onlyEnabled };
 };
 
 const toneLabel = { white: "White", yellow: "Yellow", rose: "Rose" } as const;

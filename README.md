@@ -18,11 +18,11 @@ Custom virtual try-on for **ourosjewels.com** (Shopify). Version 1 covers **earr
 | `app/routes/app._index.tsx` | Admin: product list with try-on status and search |
 | `app/routes/app.products.$id.tsx` | Admin: per-product settings, type, size in mm, one photo per tone |
 | `app/lib/cutout.server.ts` | Automatic background removal (ONNX Runtime + BiRefNet-lite) |
-| `app/lib/tryon.server.ts` | Shopify Admin API: metafield `ouros_tryon.config`, upload to Shopify Files |
+| `app/lib/tryon.server.ts` | Shopify Admin API: app-owned metafield `$app:tryon.config`, upload to Shopify Files |
 | `extensions/try-on/` | Theme app extension: the **Try On Me** app block, popup, tracking and drawing |
 | `scripts/download-model.mjs` | Downloads the 224 MB cut-out model (checksum verified) |
 
-Settings are stored per product in the JSON metafield `ouros_tryon.config`:
+Settings are stored per product in the app-owned JSON metafield `$app:tryon.config`:
 
 ```json
 {

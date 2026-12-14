@@ -1,14 +1,16 @@
 /**
  * Shopify Admin API helpers for the try-on settings stored on each product.
  *
- * Settings live in one JSON product metafield (ouros_tryon.config), which the
+ * Settings live in one app-owned JSON product metafield ($app:tryon.config), which the
  * theme app block reads directly in Liquid. Cut-out images are stored in
  * Shopify Files, so they are served from Shopify's CDN.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any -- Admin GraphQL responses are untyped here; add graphql-codegen types later if wanted. */
 import type { AdminApiContext } from "@shopify/shopify-app-react-router/server";
 
-export const TRYON_NAMESPACE = "ouros_tryon";
+// App-owned namespace: only this app can write it, and the theme app block reads it
+// in Liquid as product.metafields["$app:tryon"].config.
+export const TRYON_NAMESPACE = "$app:tryon";
 export const TRYON_KEY = "config";
 
 import {
@@ -39,6 +41,15 @@ async function gql<T = any>(admin: Admin, query: string, variables?: Record<stri
 
 /** Create the metafield definition once so it shows in the product admin. */
 export async function ensureDefinition(admin: Admin) {
+  try {
+    await createDefinition(admin);
+  } catch (e) {
+    // The definition is only a convenience; saving settings works without it.
+    console.warn("[tryon] metafield definition skipped:", (e as Error).message);
+  }
+}
+
+async function createDefinition(admin: Admin) {
   const data = await gql<any>(
     admin,
     `#graphql
@@ -56,7 +67,6 @@ export async function ensureDefinition(admin: Admin) {
         type: "json",
         ownerType: "PRODUCT",
         description: "Managed by the Ouros Try On app. Edit it in the app, not here.",
-        access: { storefront: "PUBLIC_READ" },
       },
     },
   );
@@ -87,7 +97,7 @@ export async function listProducts(
           title
           productType
           featuredMedia { preview { image { url(transform: { maxWidth: 120, maxHeight: 120 }) } } }
-          metafield(namespace: "ouros_tryon", key: "config") { jsonValue }
+          metafield(namespace: "$app:tryon", key: "config") { jsonValue }
         }
         pageInfo { hasNextPage endCursor }
       }
@@ -132,7 +142,7 @@ export async function getProduct(admin: Admin, id: string): Promise<ProductDetai
             ... on MediaImage { image { url altText } }
           }
         }
-        metafield(namespace: "ouros_tryon", key: "config") { jsonValue }
+        metafield(namespace: "$app:tryon", key: "config") { jsonValue }
       }
     }`,
     { id },
