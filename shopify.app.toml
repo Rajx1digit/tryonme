@@ -11,15 +11,19 @@ scopes = "write_products,write_files"
 [webhooks]
 api_version = "2026-10"
 
+  # These two webhooks are switched off so `shopify app dev --use-localhost` works
+  # (Shopify rejects localhost webhook URLs). Turn them back on when the app is
+  # deployed to a real https host. The handlers are still in app/routes.
+  #
   # Handled by: /app/routes/webhooks.app.uninstalled.tsx
-  [[webhooks.subscriptions]]
-  uri = "/webhooks/app/uninstalled"
-  topics = ["app/uninstalled"]
-
+  # [[webhooks.subscriptions]]
+  # uri = "/webhooks/app/uninstalled"
+  # topics = ["app/uninstalled"]
+  #
   # Handled by: /app/routes/webhooks.app.scopes_update.tsx
-  [[webhooks.subscriptions]]
-  topics = [ "app/scopes_update" ]
-  uri = "/webhooks/app/scopes_update"
+  # [[webhooks.subscriptions]]
+  # topics = [ "app/scopes_update" ]
+  # uri = "/webhooks/app/scopes_update"
 
   # Mandatory compliance topic for public apps only
   # See: https://shopify.dev/docs/apps/build/privacy-law-compliance
