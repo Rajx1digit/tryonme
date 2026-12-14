@@ -1,0 +1,804 @@
+/*
+ * Ouros Jewels "Try On Me"
+ * Live camera / photo try-on for earrings and pendants.
+ * Everything runs in the shopper's browser: no camera frame or photo leaves the device.
+ */
+(function () {
+  "use strict";
+
+  if (window.__ourosTryOnLoaded) return;
+  window.__ourosTryOnLoaded = true;
+
+  var TONES = ["white", "yellow", "rose"];
+  var TONE_LABEL = { white: "White", yellow: "Yellow", rose: "Rose" };
+  var TONE_SWATCH = { white: "#dcdde1", yellow: "#d8b45a", rose: "#e2a68f" };
+  var CHAIN_COLOR = { white: "#e6e7ea", yellow: "#d9b24c", rose: "#d99a83" };
+
+  var AVG_IRIS_DISTANCE_MM = 63; // average adult inter-pupil distance
+  var DEFAULT_SIZE_MM = { earring: 18, pendant: 14 };
+
+  // Face mesh landmark indices (MediaPipe canonical face model).
+  var LM = {
+    irisA: 468,
+    irisB: 473,
+    eyeOuterA: 33,
+    eyeOuterB: 263,
+    nose: 1,
+    faceEdgeA: 234,
+    faceEdgeB: 454,
+    jawA: 132,
+    jawB: 361,
+    lowJawA: 172,
+    lowJawB: 397,
+    chin: 152,
+    noseBridge: 168,
+  };
+
+  var visionPromise = null;
+
+  /* ---------------------------------------------------------------- utils */
+
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        if (k === "class") node.className = attrs[k];
+        else if (k === "text") node.textContent = attrs[k];
+        else if (k.indexOf("on") === 0) node.addEventListener(k.slice(2), attrs[k]);
+        else node.setAttribute(k, attrs[k]);
+      });
+    }
+    (children || []).forEach(function (c) {
+      if (c) node.appendChild(c);
+    });
+    return node;
+  }
+
+  function lerp(a, b, t) {
+    return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+  }
+
+  function dist(a, b) {
+    var dx = a.x - b.x;
+    var dy = a.y - b.y;
+    var dz = (a.z || 0) - (b.z || 0);
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+
+  function loadImage(src) {
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = function () {
+        resolve(img);
+      };
+      img.onerror = reject;
+      img.src = src;
+    });
+  }
+
+  /** Exponential smoothing for tracked points so the jewelry doesn't jitter. */
+  function Smoother(alpha) {
+    this.alpha = alpha;
+    this.state = {};
+  }
+  Smoother.prototype.point = function (key, p) {
+    var prev = this.state[key];
+    if (!prev || !p) {
+      this.state[key] = p;
+      return p;
+    }
+    var a = this.alpha;
+    var next = {
+      x: prev.x + (p.x - prev.x) * a,
+      y: prev.y + (p.y - prev.y) * a,
+      z: (prev.z || 0) + ((p.z || 0) - (prev.z || 0)) * a,
+    };
+    this.state[key] = next;
+    return next;
+  };
+  Smoother.prototype.value = function (key, v) {
+    var prev = this.state[key];
+    if (prev === undefined || prev === null) {
+      this.state[key] = v;
+      return v;
+    }
+    var next = prev + (v - prev) * this.alpha;
+    this.state[key] = next;
+    return next;
+  };
+  Smoother.prototype.reset = function () {
+    this.state = {};
+  };
+
+  /* --------------------------------------------------------- tone choice */
+
+  function availableTones(tryon) {
+    var tones = (tryon && tryon.tones) || {};
+    return TONES.filter(function (t) {
+      return tones[t] && tones[t].url;
+    });
+  }
+
+  /** Pick the tone that matches the shopper's selected variant (Material option). */
+  function toneForVariant(variant, available) {
+    if (!available.length) return null;
+    var text = ((variant && variant.options) || []).join(" ").toLowerCase();
+    var wanted = null;
+    if (/rose/.test(text)) wanted = "rose";
+    else if (/yellow/.test(text)) wanted = "yellow";
+    else if (/white|silver|platinum|argentium/.test(text)) wanted = "white";
+    else if (/gold/.test(text)) {
+      wanted = ["yellow", "rose", "white"].filter(function (t) {
+        return available.indexOf(t) >= 0;
+      })[0];
+    }
+    if (wanted && available.indexOf(wanted) >= 0) return wanted;
+    return available[0];
+  }
+
+  function currentVariantId(root, data) {
+    var fromUrl = new URLSearchParams(window.location.search).get("variant");
+    if (fromUrl) return Number(fromUrl);
+    var section = root.closest("section, .shopify-section") || document;
+    var input =
+      section.querySelector('form[action*="/cart/add"] [name="id"]') ||
+      document.querySelector('form[action*="/cart/add"] [name="id"]');
+    if (input && input.value) return Number(input.value);
+    return data.product.selectedVariantId;
+  }
+
+  function findVariant(data, id) {
+    var list = data.product.variants || [];
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return list[0];
+  }
+
+  /* ----------------------------------------------------------- mediapipe */
+
+  function loadVision(assets) {
+    if (!visionPromise) {
+      visionPromise = import(assets.visionBundle).then(function (mod) {
+        return mod.FilesetResolver.forVisionTasks(assets.wasmBase).then(function (fileset) {
+          return { mod: mod, fileset: fileset };
+        });
+      });
+      visionPromise.catch(function () {
+        visionPromise = null;
+      });
+    }
+    return visionPromise;
+  }
+
+  function createDetectors(assets, type) {
+    return loadVision(assets).then(function (v) {
+      var make = function (Klass, modelUrl, extra, delegate) {
+        var opts = {
+          baseOptions: { modelAssetPath: modelUrl, delegate: delegate },
+          runningMode: "VIDEO",
+        };
+        Object.keys(extra).forEach(function (k) {
+          opts[k] = extra[k];
+        });
+        return Klass.createFromOptions(v.fileset, opts);
+      };
+      var withFallback = function (Klass, modelUrl, extra) {
+        return make(Klass, modelUrl, extra, "GPU").catch(function () {
+          return make(Klass, modelUrl, extra, "CPU");
+        });
+      };
+      var face = withFallback(v.mod.FaceLandmarker, assets.faceModel, { numFaces: 1 });
+      var pose =
+        type === "pendant"
+          ? withFallback(v.mod.PoseLandmarker, assets.poseModel, { numPoses: 1 })
+          : Promise.resolve(null);
+      return Promise.all([face, pose]).then(function (r) {
+        return { face: r[0], pose: r[1], mode: "VIDEO" };
+      });
+    });
+  }
+
+  function setMode(detectors, mode) {
+    if (detectors.mode === mode) return Promise.resolve();
+    detectors.mode = mode;
+    var jobs = [detectors.face.setOptions({ runningMode: mode })];
+    if (detectors.pose) jobs.push(detectors.pose.setOptions({ runningMode: mode }));
+    return Promise.all(jobs);
+  }
+
+  /* ------------------------------------------------------------- placing */
+
+  /** Convert normalized landmarks to canvas pixels. */
+  function toPx(lm, w, h) {
+    return { x: lm.x * w, y: lm.y * h, z: lm.z * w };
+  }
+
+  function computeFace(landmarks, w, h, smooth) {
+    var P = function (i) {
+      return toPx(landmarks[i], w, h);
+    };
+    var irisA = P(LM.irisA);
+    var irisB = P(LM.irisB);
+    var pxPerMm = smooth.value("pxPerMm", dist(irisA, irisB) / AVG_IRIS_DISTANCE_MM);
+
+    var eyeA = P(LM.eyeOuterA);
+    var eyeB = P(LM.eyeOuterB);
+    var roll = smooth.value("roll", Math.atan2(eyeB.y - eyeA.y, eyeB.x - eyeA.x));
+
+    var edgeA = P(LM.faceEdgeA);
+    var edgeB = P(LM.faceEdgeB);
+    var nose = P(LM.nose);
+    var faceWidth = dist(edgeA, edgeB);
+
+    // How much of each side of the face is visible (head turned left/right).
+    var sideA = Math.abs(nose.x - edgeA.x);
+    var sideB = Math.abs(edgeB.x - nose.x);
+
+    // Unit vectors along the face: "across" (A->B) and "down".
+    var ax = Math.cos(roll);
+    var ay = Math.sin(roll);
+    var dx = -ay;
+    var dy = ax;
+
+    function lobe(edge, jaw, outwardSign, key) {
+      // Earlobe sits a little below the jaw corner near the ear and slightly outside the face edge.
+      var base = lerp(edge, jaw, 0.62);
+      var out = faceWidth * 0.035 * outwardSign;
+      var down = faceWidth * 0.06;
+      return smooth.point(key, {
+        x: base.x + ax * out + dx * down,
+        y: base.y + ay * out + dy * down,
+      });
+    }
+
+    var chin = P(LM.chin);
+    var bridge = P(LM.noseBridge);
+    var faceHeight = Math.hypot(chin.x - bridge.x, chin.y - bridge.y);
+
+    return {
+      pxPerMm: pxPerMm,
+      roll: roll,
+      faceWidth: faceWidth,
+      lobeA: lobe(edgeA, P(LM.jawA), -1, "lobeA"),
+      lobeB: lobe(edgeB, P(LM.jawB), 1, "lobeB"),
+      showA: sideA / Math.max(sideB, 1) > 0.33,
+      showB: sideB / Math.max(sideA, 1) > 0.33,
+      chin: chin,
+      faceHeight: faceHeight,
+      jawA: P(LM.lowJawA),
+      jawB: P(LM.lowJawB),
+      down: { x: dx, y: dy },
+    };
+  }
+
+  function computeNeck(face, poseLandmarks, w, h, smooth) {
+    var base = null;
+    var halfWidth = face ? face.faceWidth * 0.26 : null;
+    var fromFace = face
+      ? {
+          // The hollow of the neck sits about 0.4 face-heights below the chin.
+          x: face.chin.x + face.down.x * face.faceHeight * 0.4,
+          y: face.chin.y + face.down.y * face.faceHeight * 0.4,
+        }
+      : null;
+    var l = poseLandmarks && poseLandmarks[11];
+    var r = poseLandmarks && poseLandmarks[12];
+    var inFrame = function (p) {
+      return p && p.x > 0 && p.x < 1 && p.y > 0 && p.y < 1 && (p.visibility == null || p.visibility > 0.6);
+    };
+    if (inFrame(l) && inFrame(r)) {
+      var lp = toPx(l, w, h);
+      var rp = toPx(r, w, h);
+      var mid = lerp(lp, rp, 0.5);
+      var shoulderWidth = dist(lp, rp);
+      var fromPose = { x: mid.x, y: mid.y - shoulderWidth * 0.12 };
+      // Trust the shoulders only when they agree with the face.
+      if (
+        !face ||
+        (fromPose.y > face.chin.y + face.faceHeight * 0.3 &&
+          fromPose.y < face.chin.y + face.faceHeight * 1.2)
+      ) {
+        base = fromPose;
+      }
+    }
+    if (!base) base = fromFace;
+    if (!base) return null;
+    return { base: smooth.point("neck", base), halfWidth: smooth.value("neckHalf", halfWidth) };
+  }
+
+  /* --------------------------------------------------------------- modal */
+
+  function TryOn(root, data) {
+    this.root = root;
+    this.data = data;
+    this.tryon = data.tryon || {};
+    this.type = this.tryon.type === "pendant" ? "pendant" : "earring";
+    this.tones = availableTones(this.tryon);
+    this.tone = toneForVariant(findVariant(data, currentVariantId(root, data)), this.tones);
+    this.images = {};
+    this.loaded = {};
+    this.sizeScale = 1;
+    this.smooth = new Smoother(0.45);
+    this.detectors = null;
+    this.stream = null;
+    this.photo = null;
+    this.running = false;
+    this.lastResult = null;
+    this.build();
+  }
+
+  TryOn.prototype.build = function () {
+    var self = this;
+    var s = this.data.settings || {};
+
+    this.canvas = el("canvas", { class: "ouros-tryon__canvas", "aria-label": "Try-on preview" });
+    this.video = el("video", { playsinline: "", muted: "", autoplay: "" });
+    this.video.muted = true;
+    this.status = el("div", { class: "ouros-tryon__status", role: "status" });
+    this.fileInput = el("input", { type: "file", accept: "image/*", class: "ouros-tryon__file" });
+    this.fileInput.addEventListener("change", function () {
+      if (self.fileInput.files && self.fileInput.files[0]) self.usePhoto(self.fileInput.files[0]);
+      self.fileInput.value = "";
+    });
+
+    this.toneBar = el("div", { class: "ouros-tryon__tones", role: "radiogroup", "aria-label": "Metal tone" });
+    this.tones.forEach(function (t) {
+      var b = el(
+        "button",
+        {
+          type: "button",
+          class: "ouros-tryon__tone",
+          role: "radio",
+          "data-tone": t,
+          onclick: function () {
+            self.setTone(t);
+          },
+        },
+        [
+          el("span", { class: "ouros-tryon__swatch", style: "background:" + TONE_SWATCH[t] }),
+          el("span", { text: TONE_LABEL[t] }),
+        ],
+      );
+      self.toneBar.appendChild(b);
+    });
+    if (this.tones.length < 2) this.toneBar.hidden = true;
+
+    var sizeInput = el("input", {
+      type: "range",
+      min: "70",
+      max: "140",
+      value: "100",
+      "aria-label": "Adjust size",
+    });
+    sizeInput.addEventListener("input", function () {
+      self.sizeScale = Number(sizeInput.value) / 100;
+      if (self.photo) self.renderPhoto();
+    });
+
+    this.cameraBtn = el("button", {
+      type: "button",
+      class: "ouros-tryon__chip",
+      text: "Use camera",
+      onclick: function () {
+        self.startCamera();
+      },
+    });
+    var photoBtn = el("button", {
+      type: "button",
+      class: "ouros-tryon__chip",
+      text: "Upload a photo",
+      onclick: function () {
+        self.fileInput.click();
+      },
+    });
+    var snapBtn = el("button", {
+      type: "button",
+      class: "ouros-tryon__chip",
+      text: "Save picture",
+      onclick: function () {
+        self.snapshot();
+      },
+    });
+    var cartBtn = s.addToCart
+      ? el("button", {
+          type: "button",
+          class: "ouros-tryon__primary",
+          text: "Add to cart",
+          onclick: function () {
+            self.addToCart();
+          },
+        })
+      : null;
+
+    var hint =
+      this.type === "earring"
+        ? "Face the camera and tuck your hair behind your ears."
+        : "Hold the camera a little further away so your neck and shoulders are visible.";
+
+    this.dialog = el(
+      "div",
+      {
+        class: "ouros-tryon__dialog",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": "Try on " + this.data.product.title,
+      },
+      [
+        el("div", { class: "ouros-tryon__header" }, [
+          el("div", { class: "ouros-tryon__title", text: this.data.product.title }),
+          el("button", {
+            type: "button",
+            class: "ouros-tryon__close",
+            "aria-label": "Close",
+            text: "×",
+            onclick: function () {
+              self.close();
+            },
+          }),
+        ]),
+        el("div", { class: "ouros-tryon__stage" }, [this.canvas, this.status]),
+        el("div", { class: "ouros-tryon__hint", text: hint }),
+        this.toneBar,
+        el("label", { class: "ouros-tryon__size" }, [el("span", { text: "Size" }), sizeInput]),
+        el("div", { class: "ouros-tryon__actions" }, [this.cameraBtn, photoBtn, snapBtn, cartBtn]),
+        el("p", { class: "ouros-tryon__privacy", text: s.privacyText || "" }),
+        this.fileInput,
+      ],
+    );
+    this.overlay = el("div", { class: "ouros-tryon__overlay", hidden: "" }, [this.dialog]);
+    this.overlay.addEventListener("click", function (e) {
+      if (e.target === self.overlay) self.close();
+    });
+    this.onKey = function (e) {
+      if (e.key === "Escape") self.close();
+    };
+    document.body.appendChild(this.overlay);
+    this.markTone();
+  };
+
+  TryOn.prototype.setStatus = function (text) {
+    this.status.textContent = text || "";
+    this.status.hidden = !text;
+  };
+
+  TryOn.prototype.markTone = function () {
+    var self = this;
+    Array.prototype.forEach.call(this.toneBar.children, function (b) {
+      var on = b.getAttribute("data-tone") === self.tone;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+  };
+
+  TryOn.prototype.setTone = function (tone) {
+    this.tone = tone;
+    this.markTone();
+    var self = this;
+    this.loadToneImage(tone).then(function () {
+      if (self.photo) self.renderPhoto();
+    });
+  };
+
+  TryOn.prototype.loadToneImage = function (tone) {
+    var self = this;
+    if (!this.images[tone]) {
+      var info = this.tryon.tones[tone];
+      this.images[tone] = loadImage(info.url).then(function (img) {
+        self.loaded[tone] = img;
+        return img;
+      });
+    }
+    return this.images[tone];
+  };
+
+  TryOn.prototype.open = function () {
+    var self = this;
+    // Follow the shopper's current Material choice each time the popup opens.
+    this.tone = toneForVariant(
+      findVariant(this.data, currentVariantId(this.root, this.data)),
+      this.tones,
+    );
+    this.markTone();
+    this.overlay.hidden = false;
+    document.documentElement.classList.add("ouros-tryon-open");
+    document.addEventListener("keydown", this.onKey);
+    this.setStatus("Loading try-on…");
+    var prep = Promise.all([
+      this.loadToneImage(this.tone),
+      this.detectors
+        ? Promise.resolve(this.detectors)
+        : createDetectors(this.data.assets, this.type).then(function (d) {
+            self.detectors = d;
+            return d;
+          }),
+    ]);
+    prep
+      .then(function () {
+        if (!self.overlay.hidden) self.startCamera();
+      })
+      .catch(function (err) {
+        console.error("[Ouros Try On]", err);
+        self.setStatus("Sorry, the try-on could not load. Please check your connection and try again.");
+      });
+  };
+
+  TryOn.prototype.close = function () {
+    this.stopCamera();
+    this.overlay.hidden = true;
+    document.documentElement.classList.remove("ouros-tryon-open");
+    document.removeEventListener("keydown", this.onKey);
+  };
+
+  TryOn.prototype.stopCamera = function () {
+    this.running = false;
+    if (this.stream) {
+      this.stream.getTracks().forEach(function (t) {
+        t.stop();
+      });
+      this.stream = null;
+    }
+    this.video.srcObject = null;
+  };
+
+  TryOn.prototype.startCamera = function () {
+    var self = this;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      this.setStatus("Your browser can't open the camera here. Use “Upload a photo” instead.");
+      return;
+    }
+    this.photo = null;
+    this.smooth.reset();
+    this.setStatus("Starting camera…");
+    navigator.mediaDevices
+      .getUserMedia({
+        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      })
+      .then(function (stream) {
+        if (self.overlay.hidden) {
+          stream.getTracks().forEach(function (t) {
+            t.stop();
+          });
+          return;
+        }
+        self.stream = stream;
+        self.video.srcObject = stream;
+        return self.video.play().then(function () {
+          return setMode(self.detectors, "VIDEO");
+        });
+      })
+      .then(function () {
+        if (!self.stream) return;
+        self.setStatus("");
+        self.running = true;
+        self.loop();
+      })
+      .catch(function (err) {
+        console.warn("[Ouros Try On] camera", err);
+        self.setStatus("Camera not available. You can use “Upload a photo” instead.");
+      });
+  };
+
+  TryOn.prototype.loop = function () {
+    var self = this;
+    if (!this.running) return;
+    var v = this.video;
+    if (v.readyState >= 2 && v.videoWidth) {
+      var w = v.videoWidth;
+      var h = v.videoHeight;
+      if (this.canvas.width !== w) this.canvas.width = w;
+      if (this.canvas.height !== h) this.canvas.height = h;
+      var ts = performance.now();
+      var faceRes = this.detectors.face.detectForVideo(v, ts);
+      var poseRes = this.detectors.pose ? this.detectors.pose.detectForVideo(v, ts) : null;
+      this.draw(v, w, h, faceRes, poseRes, true);
+    }
+    requestAnimationFrame(function () {
+      self.loop();
+    });
+  };
+
+  TryOn.prototype.usePhoto = function (file) {
+    var self = this;
+    this.stopCamera();
+    this.setStatus("Reading photo…");
+    var url = URL.createObjectURL(file);
+    loadImage(url)
+      .then(function (img) {
+        URL.revokeObjectURL(url);
+        // Keep processing fast on phones: cap the long side.
+        var scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+        var c = document.createElement("canvas");
+        c.width = Math.round(img.naturalWidth * scale);
+        c.height = Math.round(img.naturalHeight * scale);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        self.photo = c;
+        return setMode(self.detectors, "IMAGE");
+      })
+      .then(function () {
+        self.smooth.reset();
+        var faceRes = self.detectors.face.detect(self.photo);
+        var poseRes = self.detectors.pose ? self.detectors.pose.detect(self.photo) : null;
+        self.photoResults = { face: faceRes, pose: poseRes };
+        var found = faceRes && faceRes.faceLandmarks && faceRes.faceLandmarks.length;
+        self.setStatus(found ? "" : "We couldn't find a face in this photo. Try a front-facing photo.");
+        self.renderPhoto();
+      })
+      .catch(function (err) {
+        console.warn("[Ouros Try On] photo", err);
+        self.setStatus("That photo couldn't be opened. Please try another one.");
+      });
+  };
+
+  TryOn.prototype.renderPhoto = function () {
+    if (!this.photo) return;
+    var w = this.photo.width;
+    var h = this.photo.height;
+    this.canvas.width = w;
+    this.canvas.height = h;
+    this.smooth.reset();
+    var r = this.photoResults || {};
+    this.draw(this.photo, w, h, r.face, r.pose, false);
+  };
+
+  TryOn.prototype.draw = function (source, w, h, faceRes, poseRes, mirror) {
+    var ctx = this.canvas.getContext("2d");
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+    if (mirror) {
+      // Selfie view: show the shopper as in a mirror.
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(source, 0, 0, w, h);
+
+    var faces = faceRes && faceRes.faceLandmarks;
+    var face = faces && faces.length ? computeFace(faces[0], w, h, this.smooth) : null;
+    var poses = poseRes && poseRes.landmarks;
+    var img = this.loaded[this.tone];
+
+    if (img && face) {
+      if (this.type === "earring") this.drawEarrings(ctx, img, face);
+      else this.drawPendant(ctx, img, face, computeNeck(face, poses && poses[0], w, h, this.smooth));
+    }
+    ctx.restore();
+  };
+
+  TryOn.prototype.itemSizePx = function (img, pxPerMm) {
+    var widthMm = Number(this.tryon.widthMm) || DEFAULT_SIZE_MM[this.type];
+    var w = widthMm * pxPerMm * this.sizeScale;
+    return { w: w, h: (w * img.naturalHeight) / img.naturalWidth };
+  };
+
+  TryOn.prototype.drawEarrings = function (ctx, img, face) {
+    var size = this.itemSizePx(img, face.pxPerMm);
+    // Drops hang with gravity, so they only follow part of the head tilt.
+    var angle = face.roll * 0.35;
+    var drawOne = function (p, flip) {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(angle);
+      if (flip) ctx.scale(-1, 1);
+      ctx.shadowColor = "rgba(0,0,0,0.25)";
+      ctx.shadowBlur = size.w * 0.08;
+      ctx.shadowOffsetY = size.w * 0.03;
+      // The hook / post point is the top centre of the cut-out.
+      ctx.drawImage(img, -size.w / 2, -size.w * 0.08, size.w, size.h);
+      ctx.restore();
+    };
+    if (face.showA) drawOne(face.lobeA, false);
+    if (face.showB) drawOne(face.lobeB, true);
+  };
+
+  TryOn.prototype.drawPendant = function (ctx, img, face, neck) {
+    if (!neck) return;
+    var pxPerMm = face.pxPerMm;
+    var size = this.itemSizePx(img, pxPerMm);
+    var dropMm = Number(this.tryon.dropMm) || Number((this.data.settings || {}).chainDropMm) || 45;
+    var bail = { x: neck.base.x, y: neck.base.y + dropMm * pxPerMm };
+
+    if (!this.tryon.includesChain) {
+      // Draw a fine chain from the sides of the neck down to the pendant.
+      var top = neck.base.y - neck.halfWidth * 0.9;
+      var leftTop = { x: neck.base.x - neck.halfWidth, y: top };
+      var rightTop = { x: neck.base.x + neck.halfWidth, y: top };
+      ctx.save();
+      ctx.lineWidth = Math.max(1.2, 0.9 * pxPerMm);
+      ctx.lineCap = "round";
+      ctx.strokeStyle = CHAIN_COLOR[this.tone] || CHAIN_COLOR.white;
+      ctx.shadowColor = "rgba(0,0,0,0.3)";
+      ctx.shadowBlur = 2;
+      ctx.beginPath();
+      ctx.moveTo(leftTop.x, leftTop.y);
+      ctx.quadraticCurveTo(leftTop.x + neck.halfWidth * 0.1, bail.y, bail.x, bail.y);
+      ctx.quadraticCurveTo(rightTop.x - neck.halfWidth * 0.1, bail.y, rightTop.x, rightTop.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,0.3)";
+    ctx.shadowBlur = size.w * 0.1;
+    ctx.shadowOffsetY = size.w * 0.04;
+    if (this.tryon.includesChain) {
+      // Photo already shows the chain: its top edge sits around the neck.
+      var top2 = neck.base.y - neck.halfWidth * 0.9;
+      ctx.drawImage(img, bail.x - size.w / 2, top2, size.w, size.h);
+    } else {
+      ctx.drawImage(img, bail.x - size.w / 2, bail.y - size.w * 0.05, size.w, size.h);
+    }
+    ctx.restore();
+  };
+
+  TryOn.prototype.snapshot = function () {
+    var self = this;
+    if (!this.canvas.width) return;
+    this.canvas.toBlob(
+      function (blob) {
+        if (!blob) return;
+        var name = (self.data.product.title || "try-on").replace(/[^a-z0-9]+/gi, "-") + ".jpg";
+        var file = new File([blob], name, { type: "image/jpeg" });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          navigator.share({ files: [file], title: self.data.product.title }).catch(function () {});
+          return;
+        }
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () {
+          URL.revokeObjectURL(a.href);
+          a.remove();
+        }, 1000);
+      },
+      "image/jpeg",
+      0.92,
+    );
+  };
+
+  TryOn.prototype.addToCart = function () {
+    var section = this.root.closest("section, .shopify-section") || document;
+    var form =
+      section.querySelector('form[action*="/cart/add"]') ||
+      document.querySelector('form[action*="/cart/add"]');
+    var submit = form && form.querySelector('[type="submit"], button[name="add"]');
+    this.close();
+    if (submit) submit.click();
+    else if (form) form.requestSubmit ? form.requestSubmit() : form.submit();
+  };
+
+  /* ---------------------------------------------------------------- init */
+
+  function init(root) {
+    if (root.__ourosTryOn) return;
+    var cfgNode = root.querySelector("[data-ouros-tryon-config]");
+    if (!cfgNode) return;
+    var data;
+    try {
+      data = JSON.parse(cfgNode.textContent);
+    } catch (e) {
+      console.error("[Ouros Try On] bad config", e);
+      return;
+    }
+    if (!availableTones(data.tryon).length) return;
+    var instance = null;
+    root.__ourosTryOn = true;
+    root.querySelector("[data-ouros-tryon-open]").addEventListener("click", function () {
+      if (!instance) instance = new TryOn(root, data);
+      instance.open();
+    });
+  }
+
+  function initAll() {
+    document.querySelectorAll("[data-ouros-tryon]").forEach(init);
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initAll);
+  else initAll();
+  // Theme editor: re-init when the block is added or moved.
+  document.addEventListener("shopify:section:load", initAll);
+
+  // Exposed for automated tests only.
+  window.__ourosTryOnInternals = { toneForVariant: toneForVariant, availableTones: availableTones };
+})();

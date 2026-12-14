@@ -1,0 +1,444 @@
+import { useEffect, useState, type CSSProperties } from "react";
+import type { ActionFunctionArgs, HeadersFunction, LoaderFunctionArgs } from "react-router";
+import { useFetcher, useLoaderData } from "react-router";
+import { useAppBridge } from "@shopify/app-bridge-react";
+import { boundary } from "@shopify/shopify-app-react-router/server";
+import { authenticate } from "../shopify.server";
+import { removeBackground } from "../lib/cutout.server";
+import { deleteConfig, deleteFiles, getProduct, saveConfig, uploadPng } from "../lib/tryon.server";
+import {
+  DEFAULT_WIDTH_MM,
+  emptyConfig,
+  guessType,
+  toneForMaterial,
+  TONES,
+  type Tone,
+  type TryOnConfig,
+  type TryOnType,
+} from "../lib/tryon.shared";
+
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const TONE_LABEL: Record<Tone, string> = { white: "White", yellow: "Yellow", rose: "Rose" };
+
+function productGid(id: string | undefined) {
+  if (!id || !/^\d+$/.test(id)) throw new Response("Not found", { status: 404 });
+  return `gid://shopify/Product/${id}`;
+}
+
+export const loader = async ({ request, params }: LoaderFunctionArgs) => {
+  const { admin } = await authenticate.admin(request);
+  const product = await getProduct(admin, productGid(params.id));
+  if (!product) throw new Response("Product not found", { status: 404 });
+  const suggestedType = guessType(`${product.productType} ${product.tags.join(" ")} ${product.title}`);
+  return { product, suggestedType };
+};
+
+type ActionResult = {
+  ok: boolean;
+  saved: Tone[];
+  removed: Tone[];
+  errors: string[];
+  notes: string[];
+};
+
+export const action = async ({ request, params }: ActionFunctionArgs): Promise<ActionResult> => {
+  const { admin } = await authenticate.admin(request);
+  const id = productGid(params.id);
+  const product = await getProduct(admin, id);
+  if (!product) throw new Response("Product not found", { status: 404 });
+
+  const form = await request.formData();
+  const result: ActionResult = { ok: true, saved: [], removed: [], errors: [], notes: [] };
+
+  if (form.get("intent") === "disable") {
+    const fileIds = TONES.map((t) => product.config?.tones?.[t]?.fileId).filter(Boolean) as string[];
+    await deleteConfig(admin, id);
+    await deleteFiles(admin, fileIds).catch((e) => console.warn("[tryon] file cleanup", e));
+    result.removed = [...TONES];
+    result.notes.push("Try-on turned off for this product.");
+    return result;
+  }
+
+  const type: TryOnType = form.get("type") === "pendant" ? "pendant" : "earring";
+  const config: TryOnConfig = product.config
+    ? { ...product.config, tones: { ...product.config.tones } }
+    : emptyConfig(type);
+  const typeChanged = config.type !== type;
+  config.type = type;
+  config.version = 1;
+
+  const widthMm = Number(form.get("widthMm"));
+  config.widthMm = widthMm > 0 && widthMm < 200 ? widthMm : DEFAULT_WIDTH_MM[type];
+  if (type === "pendant") {
+    const dropMm = Number(form.get("dropMm"));
+    config.dropMm = dropMm > 0 && dropMm < 300 ? dropMm : undefined;
+    config.includesChain = form.get("includesChain") === "1";
+  } else {
+    delete config.dropMm;
+    delete config.includesChain;
+  }
+
+  const allowedSources = new Set(product.images.map((i) => i.url));
+  const staleFileIds: string[] = [];
+
+  for (const tone of TONES) {
+    const existing = config.tones[tone];
+    if (form.get(`remove_${tone}`) === "1") {
+      if (existing) {
+        staleFileIds.push(existing.fileId);
+        delete config.tones[tone];
+        result.removed.push(tone);
+      }
+      continue;
+    }
+
+    let input: Buffer | null = null;
+    let source = "";
+    const file = form.get(`file_${tone}`);
+    const src = String(form.get(`src_${tone}`) || "");
+    try {
+      if (file && typeof file === "object" && file.size > 0) {
+        if (file.size > MAX_UPLOAD_BYTES) throw new Error("the photo is larger than 20 MB");
+        input = Buffer.from(await file.arrayBuffer());
+        source = file.name;
+      } else if (src) {
+        // Only allow this product's own photos (no arbitrary URLs).
+        if (!allowedSources.has(src)) throw new Error("that product photo was not found");
+        const res = await fetch(src);
+        if (!res.ok) throw new Error(`could not download the product photo (${res.status})`);
+        input = Buffer.from(await res.arrayBuffer());
+        source = src.split("/").pop()?.split("?")[0] || "product photo";
+      }
+      if (!input) continue;
+
+      const cut = await removeBackground(input, type);
+      const uploaded = await uploadPng(
+        admin,
+        cut.png,
+        `tryon-${product.handle}-${tone}.png`,
+        `${product.title} – ${TONE_LABEL[tone]} try-on cut-out`,
+      );
+      if (existing) staleFileIds.push(existing.fileId);
+      config.tones[tone] = {
+        url: uploaded.url,
+        fileId: uploaded.fileId,
+        width: cut.width,
+        height: cut.height,
+        source,
+        updatedAt: new Date().toISOString(),
+      };
+      result.saved.push(tone);
+      if (cut.splitPair) {
+        result.notes.push(`${TONE_LABEL[tone]}: the photo showed a pair, so one earring was kept.`);
+      }
+      if (cut.alreadyTransparent) {
+        result.notes.push(`${TONE_LABEL[tone]}: the photo already had a transparent background, so it was used as is.`);
+      }
+    } catch (e) {
+      console.error("[tryon] tone", tone, e);
+      result.ok = false;
+      result.errors.push(`${TONE_LABEL[tone]}: ${(e as Error).message}`);
+    }
+  }
+
+  if (typeChanged && Object.keys(config.tones).length && !result.saved.length) {
+    result.notes.push("You changed the jewelry type. Re-upload the photos so they are cut out for the new type.");
+  }
+
+  if (Object.keys(config.tones).length) {
+    await saveConfig(admin, id, config);
+  } else if (product.config) {
+    await deleteConfig(admin, id);
+  }
+  await deleteFiles(admin, staleFileIds).catch((e) => console.warn("[tryon] file cleanup", e));
+  return result;
+};
+
+export default function ProductTryOn() {
+  const { product, suggestedType } = useLoaderData<typeof loader>();
+  const fetcher = useFetcher<typeof action>();
+  const shopify = useAppBridge();
+  const config = product.config;
+  const [type, setType] = useState<TryOnType>(config?.type ?? suggestedType);
+  const busy = fetcher.state !== "idle";
+
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data) {
+      if (fetcher.data.ok) shopify.toast.show("Try-on saved");
+      else shopify.toast.show("Some photos could not be saved", { isError: true });
+    }
+  }, [fetcher.state, fetcher.data, shopify]);
+
+  // Re-mount the form (clearing chosen files) whenever the saved settings change.
+  const formKey = JSON.stringify([
+    config?.type,
+    config?.widthMm,
+    TONES.map((t) => config?.tones?.[t]?.updatedAt ?? ""),
+  ]);
+  const available = TONES.filter((t) => config?.tones?.[t]?.url);
+  const materialOption =
+    product.options.find((o) => /material|metal/i.test(o.name)) ?? product.options[0];
+
+  return (
+    <s-page heading={product.title}>
+      <s-link slot="breadcrumb-actions" href="/app">
+        Try On Me
+      </s-link>
+
+      {fetcher.data?.errors?.length ? (
+        <s-banner tone="critical" heading="Some photos could not be saved">
+          {fetcher.data.errors.map((e) => (
+            <s-paragraph key={e}>{e}</s-paragraph>
+          ))}
+        </s-banner>
+      ) : null}
+      {fetcher.data?.notes?.length ? (
+        <s-banner tone="info">
+          {fetcher.data.notes.map((n) => (
+            <s-paragraph key={n}>{n}</s-paragraph>
+          ))}
+        </s-banner>
+      ) : null}
+
+      <fetcher.Form method="post" encType="multipart/form-data" key={formKey}>
+        <s-section heading="Jewelry type and size">
+          <div style={grid2}>
+            <label style={field}>
+              <span style={labelText}>Type</span>
+              <select
+                name="type"
+                value={type}
+                onChange={(e) => setType(e.target.value as TryOnType)}
+                style={inputStyle}
+              >
+                <option value="earring">Earrings (shown on both ears)</option>
+                <option value="pendant">Pendant / necklace</option>
+              </select>
+            </label>
+            <label style={field}>
+              <span style={labelText}>
+                {type === "earring" ? "Width of one earring (mm)" : "Width of the pendant (mm)"}
+              </span>
+              <input
+                type="number"
+                name="widthMm"
+                min={1}
+                max={199}
+                step={0.5}
+                defaultValue={config?.widthMm ?? DEFAULT_WIDTH_MM[type]}
+                style={inputStyle}
+              />
+              <span style={help}>The widest part, measured straight on. This sets the true size on the shopper.</span>
+            </label>
+            {type === "pendant" && (
+              <>
+                <label style={field}>
+                  <span style={labelText}>Drop below the neck (mm, optional)</span>
+                  <input
+                    type="number"
+                    name="dropMm"
+                    min={1}
+                    max={299}
+                    step={1}
+                    defaultValue={config?.dropMm ?? ""}
+                    placeholder="Theme default"
+                    style={inputStyle}
+                  />
+                  <span style={help}>Longer chains hang lower. Leave empty to use the theme setting.</span>
+                </label>
+                <label style={{ ...field, flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <input type="checkbox" name="includesChain" value="1" defaultChecked={!!config?.includesChain} />
+                  <span>The photo already shows the chain (otherwise a fine chain is drawn for you)</span>
+                </label>
+              </>
+            )}
+          </div>
+        </s-section>
+
+        <s-section heading="Photos by metal tone">
+          <s-paragraph>
+            Upload a front-facing photo for each tone you sell, or pick one of this product&apos;s photos.
+            The background is removed automatically on save. Only the jewelry is kept; it is not
+            redrawn or changed. Leave a tone empty if you don&apos;t offer it.
+          </s-paragraph>
+          <div style={toneGrid}>
+            {TONES.map((tone) => (
+              <ToneCard
+                key={tone}
+                tone={tone}
+                current={config?.tones?.[tone]?.url}
+                images={product.images}
+              />
+            ))}
+          </div>
+        </s-section>
+
+        <s-section heading="Which tone shoppers see first">
+          {available.length === 0 ? (
+            <s-paragraph>Upload at least one photo to turn on the try-on for this product.</s-paragraph>
+          ) : materialOption ? (
+            <div style={{ display: "grid", gap: 4 }}>
+              {materialOption.values.map((v) => (
+                <div key={v} style={{ fontSize: 13 }}>
+                  {v} → <strong>{TONE_LABEL[toneForMaterial(v, available) as Tone]}</strong>
+                </div>
+              ))}
+              <span style={help}>Shoppers can switch to any other uploaded tone inside the try-on.</span>
+            </div>
+          ) : (
+            <s-paragraph>Shoppers start with {TONE_LABEL[available[0]]} and can switch tones.</s-paragraph>
+          )}
+        </s-section>
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "16px 0", flexWrap: "wrap" }}>
+          <button type="submit" name="intent" value="save" disabled={busy} style={primaryButton}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+          {busy && (
+            <span style={help}>Removing backgrounds takes about 10 to 20 seconds per photo.</span>
+          )}
+          {config && !busy && (
+            <button
+              type="submit"
+              name="intent"
+              value="disable"
+              style={dangerButton}
+              onClick={(e) => {
+                if (!window.confirm("Turn off try-on for this product and delete its cut-out photos?")) {
+                  e.preventDefault();
+                }
+              }}
+            >
+              Turn off try-on
+            </button>
+          )}
+        </div>
+      </fetcher.Form>
+    </s-page>
+  );
+}
+
+function ToneCard({
+  tone,
+  current,
+  images,
+}: {
+  tone: Tone;
+  current?: string;
+  images: { url: string; alt: string | null }[];
+}) {
+  const [preview, setPreview] = useState<string | null>(null);
+  const [src, setSrc] = useState("");
+  const [remove, setRemove] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (preview?.startsWith("blob:")) URL.revokeObjectURL(preview);
+    };
+  }, [preview]);
+
+  return (
+    <div style={card}>
+      <div style={{ fontWeight: 600 }}>{TONE_LABEL[tone]}</div>
+      <div style={checker}>
+        {remove ? (
+          <span style={help}>Will be removed</span>
+        ) : preview || src ? (
+          <img src={preview || src} alt="" style={previewImg} />
+        ) : current ? (
+          <img src={current} alt={`${TONE_LABEL[tone]} cut-out`} style={previewImg} />
+        ) : (
+          <span style={help}>No photo</span>
+        )}
+      </div>
+      {(preview || src) && !remove && <span style={help}>New photo: background is removed when you save.</span>}
+
+      <label style={field}>
+        <span style={labelText}>Upload photo</span>
+        <input
+          type="file"
+          name={`file_${tone}`}
+          accept="image/png,image/jpeg,image/webp"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            setSrc("");
+            setRemove(false);
+            setPreview(f ? URL.createObjectURL(f) : null);
+          }}
+        />
+      </label>
+
+      {images.length > 0 && (
+        <label style={field}>
+          <span style={labelText}>Or use a product photo</span>
+          <select
+            name={`src_${tone}`}
+            value={src}
+            onChange={(e) => {
+              setSrc(e.target.value);
+              setPreview(null);
+              setRemove(false);
+            }}
+            style={inputStyle}
+          >
+            <option value="">—</option>
+            {images.map((img, i) => (
+              <option key={img.url} value={img.url}>
+                Photo {i + 1}
+                {img.alt ? `: ${img.alt.slice(0, 60)}` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      {current && (
+        <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13 }}>
+          <input
+            type="checkbox"
+            name={`remove_${tone}`}
+            value="1"
+            checked={remove}
+            onChange={(e) => setRemove(e.target.checked)}
+          />
+          Remove this tone
+        </label>
+      )}
+    </div>
+  );
+}
+
+const grid2: CSSProperties = { display: "grid", gap: 16, gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))" };
+const toneGrid: CSSProperties = { display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", marginTop: 12 };
+const field: CSSProperties = { display: "flex", flexDirection: "column", gap: 4 };
+const labelText: CSSProperties = { fontSize: 13, fontWeight: 500 };
+const help: CSSProperties = { fontSize: 12, color: "#616161" };
+const inputStyle: CSSProperties = { padding: "7px 9px", border: "1px solid #8a8a8a", borderRadius: 8, font: "inherit" };
+const card: CSSProperties = { display: "flex", flexDirection: "column", gap: 10, padding: 12, border: "1px solid #e3e3e3", borderRadius: 10 };
+const checker: CSSProperties = {
+  height: 180,
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  borderRadius: 8,
+  backgroundColor: "#fff",
+  backgroundImage:
+    "linear-gradient(45deg,#eee 25%,transparent 25%),linear-gradient(-45deg,#eee 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#eee 75%),linear-gradient(-45deg,transparent 75%,#eee 75%)",
+  backgroundSize: "16px 16px",
+  backgroundPosition: "0 0,0 8px,8px -8px,-8px 0",
+};
+const previewImg: CSSProperties = { maxWidth: "100%", maxHeight: 170, objectFit: "contain" };
+const primaryButton: CSSProperties = {
+  padding: "9px 18px",
+  border: 0,
+  borderRadius: 8,
+  background: "#303030",
+  color: "#fff",
+  font: "inherit",
+  cursor: "pointer",
+};
+const dangerButton: CSSProperties = { ...primaryButton, background: "#fff", color: "#8e1f0b", border: "1px solid #8e1f0b" };
+
+export const headers: HeadersFunction = (headersArgs) => {
+  return boundary.headers(headersArgs);
+};
