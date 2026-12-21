@@ -864,16 +864,62 @@
 
   TryOn.prototype.drawRing = function (ctx, img, finger) {
     var widthMm = Number(this.tryon.widthMm) || DEFAULT_SIZE_MM.ring;
-    var w = finger.fingerWidth * (widthMm / AVG_RING_FINGER_MM) * this.sizeScale;
+    var fw = finger.fingerWidth * this.sizeScale; // finger edge to edge, in canvas pixels
+    var w = fw * (widthMm / AVG_RING_FINGER_MM);
     var h = (w * img.naturalHeight) / img.naturalWidth;
+
+    // Build the ring on a scratch canvas so it can be shaped to the finger before drawing.
+    var pad = 4;
+    var cw = Math.ceil(w + pad * 2);
+    var chh = Math.ceil(h + pad * 2);
+    var off = this.ringCanvas || (this.ringCanvas = document.createElement("canvas"));
+    if (off.width !== cw) off.width = cw;
+    if (off.height !== chh) off.height = chh;
+    var o = off.getContext("2d");
+    o.save();
+    o.clearRect(0, 0, cw, chh);
+    o.globalCompositeOperation = "source-over";
+    o.drawImage(img, pad, pad, w, h);
+
+    var cx = cw / 2;
+    var left = cx - fw / 2;
+    // 1) The band disappears round the sides of the finger: fade it out at the finger edges.
+    var fade = o.createLinearGradient(left, 0, left + fw, 0);
+    fade.addColorStop(0, "rgba(0,0,0,0)");
+    fade.addColorStop(0.1, "rgba(0,0,0,0.85)");
+    fade.addColorStop(0.2, "rgba(0,0,0,1)");
+    fade.addColorStop(0.8, "rgba(0,0,0,1)");
+    fade.addColorStop(0.9, "rgba(0,0,0,0.85)");
+    fade.addColorStop(1, "rgba(0,0,0,0)");
+    o.globalCompositeOperation = "destination-in";
+    o.fillStyle = fade;
+    o.fillRect(0, 0, cw, chh);
+    // 2) Metal curving away from the light gets darker towards the finger edges.
+    var shade = o.createLinearGradient(left, 0, left + fw, 0);
+    shade.addColorStop(0, "rgba(0,0,0,0.45)");
+    shade.addColorStop(0.25, "rgba(0,0,0,0)");
+    shade.addColorStop(0.75, "rgba(0,0,0,0)");
+    shade.addColorStop(1, "rgba(0,0,0,0.45)");
+    o.globalCompositeOperation = "source-atop";
+    o.fillStyle = shade;
+    o.fillRect(0, 0, cw, chh);
+    o.restore();
+
     ctx.save();
     ctx.translate(finger.center.x, finger.center.y);
     // The photo's band runs left to right, so turn it to lie across the finger.
     ctx.rotate(finger.angle + Math.PI / 2);
+    // A soft contact shadow on the skin just below the band.
+    var sh = ctx.createLinearGradient(0, -fw * 0.02, 0, fw * 0.16);
+    sh.addColorStop(0, "rgba(40,20,10,0)");
+    sh.addColorStop(0.4, "rgba(40,20,10,0.22)");
+    sh.addColorStop(1, "rgba(40,20,10,0)");
+    ctx.fillStyle = sh;
+    ctx.fillRect(-fw * 0.42, -fw * 0.02, fw * 0.84, fw * 0.18);
     ctx.shadowColor = "rgba(0,0,0,0.3)";
-    ctx.shadowBlur = w * 0.06;
+    ctx.shadowBlur = w * 0.05;
     ctx.shadowOffsetY = w * 0.02;
-    ctx.drawImage(img, -w / 2, -h / 2, w, h);
+    ctx.drawImage(off, -cw / 2, -chh / 2);
     ctx.restore();
   };
 
