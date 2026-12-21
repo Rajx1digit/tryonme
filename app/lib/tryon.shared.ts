@@ -13,6 +13,8 @@ export interface ToneImage {
   /** Where the photo came from, for the admin's reference. */
   source?: string;
   updatedAt: string;
+  /** True when this tone was made automatically by recolouring another tone's photo. */
+  auto?: boolean;
 }
 
 export interface TryOnConfig {

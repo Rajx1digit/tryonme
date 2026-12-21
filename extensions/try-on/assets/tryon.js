@@ -201,7 +201,13 @@
           : none;
       var hand =
         type === "ring"
-          ? withFallback(v.mod.HandLandmarker, assets.handModel, { numHands: 1 })
+          ? withFallback(v.mod.HandLandmarker, assets.handModel, {
+              numHands: 1,
+              // Lower thresholds keep the ring on the finger when the hand moves or the light is poor.
+              minHandDetectionConfidence: 0.3,
+              minHandPresenceConfidence: 0.3,
+              minTrackingConfidence: 0.3,
+            })
           : none;
       return Promise.all([face, pose, hand]).then(function (r) {
         return { face: r[0], pose: r[1], hand: r[2], mode: "VIDEO" };
@@ -349,6 +355,71 @@
     };
   }
 
+  /** A faint hand outline that shows the shopper where to hold their hand. */
+  function drawHandGuide(ctx, w, h) {
+    var s = Math.min(w, h) / 100; // guide units: 100 = shorter canvas side
+    var cx = w / 2;
+    var top = h / 2 - 42 * s;
+    ctx.save();
+    ctx.lineWidth = Math.max(2, s * 0.6);
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.fillStyle = "rgba(255,255,255,0.12)";
+    ctx.setLineDash([s * 2.2, s * 1.6]);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    var finger = function (x, y, len, width, angle) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle || 0);
+      ctx.beginPath();
+      ctx.moveTo(-width / 2, 0);
+      ctx.lineTo(-width / 2, -len + width / 2);
+      ctx.arc(0, -len + width / 2, width / 2, Math.PI, 0);
+      ctx.lineTo(width / 2, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    };
+    var palmTop = top + 40 * s;
+    // index, middle, ring, little
+    finger(cx - 13 * s, palmTop + 2 * s, 27 * s, 8 * s, -0.12);
+    finger(cx - 4 * s, palmTop, 31 * s, 8.4 * s, -0.03);
+    finger(cx + 5.5 * s, palmTop + 1 * s, 28 * s, 8 * s, 0.06);
+    finger(cx + 14 * s, palmTop + 5 * s, 21 * s, 7 * s, 0.18);
+    // thumb
+    finger(cx - 17 * s, palmTop + 22 * s, 20 * s, 8.5 * s, -0.85);
+    // palm
+    ctx.beginPath();
+    var pw = 36 * s;
+    var ph = 34 * s;
+    var r = 8 * s;
+    var x0 = cx - pw / 2 - 0.5 * s;
+    var y0 = palmTop;
+    ctx.moveTo(x0 + r, y0);
+    ctx.lineTo(x0 + pw - r, y0);
+    ctx.quadraticCurveTo(x0 + pw, y0, x0 + pw, y0 + r);
+    ctx.lineTo(x0 + pw - 2 * s, y0 + ph);
+    ctx.lineTo(x0 + 4 * s, y0 + ph);
+    ctx.lineTo(x0, y0 + r);
+    ctx.quadraticCurveTo(x0, y0, x0 + r, y0);
+    ctx.fill();
+    ctx.stroke();
+    // where the ring goes
+    ctx.setLineDash([]);
+    ctx.strokeStyle = "rgba(216,180,90,0.95)";
+    ctx.lineWidth = Math.max(3, s * 1.2);
+    ctx.save();
+    ctx.translate(cx + 5.5 * s, palmTop - 6 * s);
+    ctx.rotate(0.06);
+    ctx.beginPath();
+    ctx.moveTo(-4.6 * s, 0);
+    ctx.lineTo(4.6 * s, 0);
+    ctx.stroke();
+    ctx.restore();
+    ctx.restore();
+  }
+
   /* --------------------------------------------------------------- modal */
 
   function TryOn(root, data) {
@@ -367,6 +438,12 @@
     this.photo = null;
     this.running = false;
     this.lastResult = null;
+    this.lastHandAt = 0;
+    this.lastFinger = null;
+    this.guideShown = false;
+    var touch = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+    // On phones a ring is easier with the back camera (other hand free); everything else starts with the selfie camera.
+    this.facing = this.type === "ring" && touch ? "environment" : "user";
     this.build();
   }
 
@@ -434,6 +511,17 @@
         self.fileInput.click();
       },
     });
+    var flipBtn = el("button", {
+      type: "button",
+      class: "ouros-tryon__chip",
+      text: "Switch camera",
+      "aria-label": "Switch between front and back camera",
+      onclick: function () {
+        self.facing = self.facing === "user" ? "environment" : "user";
+        self.stopCamera();
+        self.startCamera();
+      },
+    });
     var snapBtn = el("button", {
       type: "button",
       class: "ouros-tryon__chip",
@@ -484,7 +572,7 @@
         el("div", { class: "ouros-tryon__hint", text: hint }),
         this.toneBar,
         el("label", { class: "ouros-tryon__size" }, [el("span", { text: "Size" }), sizeInput]),
-        el("div", { class: "ouros-tryon__actions" }, [this.cameraBtn, photoBtn, snapBtn, cartBtn]),
+        el("div", { class: "ouros-tryon__actions" }, [this.cameraBtn, flipBtn, photoBtn, snapBtn, cartBtn]),
         el("p", { class: "ouros-tryon__privacy", text: s.privacyText || "" }),
         this.fileInput,
       ],
@@ -591,11 +679,13 @@
       return;
     }
     this.photo = null;
+    this.guideShown = false;
+    this.lastFinger = null;
     this.smooth.reset();
     this.setStatus("Starting camera…");
     navigator.mediaDevices
       .getUserMedia({
-        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: { facingMode: { ideal: this.facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       })
       .then(function (stream) {
@@ -637,7 +727,7 @@
       var faceRes = d.face ? d.face.detectForVideo(v, ts) : null;
       var poseRes = d.pose ? d.pose.detectForVideo(v, ts) : null;
       var handRes = d.hand ? d.hand.detectForVideo(v, ts) : null;
-      this.draw(v, w, h, faceRes, poseRes, handRes, true);
+      this.draw(v, w, h, faceRes, poseRes, handRes, this.facing === "user");
     }
     requestAnimationFrame(function () {
       self.loop();
@@ -710,9 +800,26 @@
     var img = this.loaded[this.tone];
     if (this.type === "ring") {
       var hands = handRes && handRes.landmarks;
-      if (img && hands && hands.length) this.drawRing(ctx, img, computeRingFinger(hands[0], w, h, this.smooth));
-      else if (!hands || !hands.length) this.smooth.reset();
+      var now = performance.now();
+      var live = !this.photo;
+      if (hands && hands.length) {
+        this.lastFinger = computeRingFinger(hands[0], w, h, this.smooth);
+        this.lastHandAt = now;
+      } else if (!live || now - this.lastHandAt > 400) {
+        // Keep the ring in place through short tracking drop-outs, then let go.
+        this.lastFinger = null;
+        this.smooth.reset();
+      }
+      if (img && this.lastFinger) this.drawRing(ctx, img, this.lastFinger);
       ctx.restore();
+      if (live) {
+        var showGuide = !this.lastFinger;
+        if (showGuide) drawHandGuide(ctx, w, h);
+        if (showGuide !== this.guideShown) {
+          this.guideShown = showGuide;
+          this.setStatus(showGuide ? "Place the back of your hand inside the outline, fingers spread." : "");
+        }
+      }
       return;
     }
 

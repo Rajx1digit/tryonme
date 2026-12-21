@@ -5,6 +5,7 @@ import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import { removeBackground } from "../lib/cutout.server";
+import { canRecolorFrom, recolorMetal } from "../lib/recolor.server";
 import { deleteConfig, deleteFiles, getProduct, saveConfig, uploadPng } from "../lib/tryon.server";
 import {
   DEFAULT_WIDTH_MM,
@@ -81,6 +82,7 @@ export const action = async ({ request, params }: ActionFunctionArgs): Promise<A
 
   const allowedSources = new Set(product.images.map((i) => i.url));
   const staleFileIds: string[] = [];
+  const cutThisRound: Partial<Record<Tone, Buffer>> = {};
 
   for (const tone of TONES) {
     const existing = config.tones[tone];
@@ -120,6 +122,7 @@ export const action = async ({ request, params }: ActionFunctionArgs): Promise<A
         `${product.title} – ${TONE_LABEL[tone]} try-on cut-out`,
       );
       if (existing) staleFileIds.push(existing.fileId);
+      cutThisRound[tone] = cut.png;
       config.tones[tone] = {
         url: uploaded.url,
         fileId: uploaded.fileId,
@@ -139,6 +142,64 @@ export const action = async ({ request, params }: ActionFunctionArgs): Promise<A
       console.error("[tryon] tone", tone, e);
       result.ok = false;
       result.errors.push(`${TONE_LABEL[tone]}: ${(e as Error).message}`);
+    }
+  }
+
+  if (form.get("autoTones") === "1") {
+    try {
+      await fillAutoTones();
+    } catch (e) {
+      console.error("[tryon] auto tones", e);
+      result.ok = false;
+      result.errors.push(`Automatic colours: ${(e as Error).message}`);
+    }
+  }
+
+  async function fillAutoTones() {
+    // Use a real (not auto-made) yellow or rose photo as the source.
+    const sourceTone = (["yellow", "rose"] as Tone[]).find(
+      (t) => config.tones[t] && !config.tones[t]!.auto && canRecolorFrom(t),
+    );
+    if (!sourceTone) {
+      if (config.tones.white && !config.tones.yellow && !config.tones.rose) {
+        result.notes.push(
+          "Automatic colours need a yellow or rose gold photo. From a white metal photo the metal and the diamonds can't be told apart.",
+        );
+      }
+      return;
+    }
+    const sourceChanged = !!cutThisRound[sourceTone];
+    let sourcePng = cutThisRound[sourceTone];
+    for (const tone of TONES) {
+      if (tone === sourceTone || result.removed.includes(tone)) continue;
+      const existing = config.tones[tone];
+      if (existing && !existing.auto) continue; // a real photo always wins
+      if (existing?.auto && !sourceChanged) continue; // already made from this photo
+      if (!sourcePng) {
+        const res = await fetch(config.tones[sourceTone]!.url);
+        if (!res.ok) throw new Error(`could not read the ${TONE_LABEL[sourceTone]} cut-out (${res.status})`);
+        sourcePng = Buffer.from(await res.arrayBuffer());
+      }
+      const png = await recolorMetal(sourcePng, tone);
+      const meta = config.tones[sourceTone]!;
+      const uploaded = await uploadPng(
+        admin,
+        png,
+        `tryon-${product!.handle}-${tone}.png`,
+        `${product!.title} – ${TONE_LABEL[tone]} try-on cut-out (recoloured from ${TONE_LABEL[sourceTone]})`,
+      );
+      if (existing) staleFileIds.push(existing.fileId);
+      config.tones[tone] = {
+        url: uploaded.url,
+        fileId: uploaded.fileId,
+        width: meta.width,
+        height: meta.height,
+        source: `Recoloured from the ${TONE_LABEL[sourceTone]} photo`,
+        updatedAt: new Date().toISOString(),
+        auto: true,
+      };
+      result.saved.push(tone);
+      result.notes.push(`${TONE_LABEL[tone]}: made from the ${TONE_LABEL[sourceTone]} photo by changing only the metal colour.`);
     }
   }
 
@@ -268,7 +329,7 @@ export default function ProductTryOn() {
         <s-section heading="Photos by metal tone">
           <s-paragraph>
             {type === "ring"
-              ? "Upload a photo of the ring taken from straight above, looking down at the stone, with the band running left to right. Angled or side views will look wrong on the hand."
+              ? "Use the ring's main front photo on a plain background (the usual studio shot). Side or on-hand photos won't work."
               : "Upload a front-facing photo for each tone you sell, or pick one of this product\u2019s photos."}{" "}
             The background is removed automatically on save. Only the jewelry is kept; it is not
             redrawn or changed. Leave a tone empty if you don&apos;t offer it.
@@ -283,6 +344,14 @@ export default function ProductTryOn() {
               />
             ))}
           </div>
+          <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 12 }}>
+            <input type="checkbox" name="autoTones" value="1" defaultChecked />
+            <span>
+              <strong>Make the missing tones automatically.</strong> From a yellow or rose gold photo, the other
+              tones are made by changing only the metal colour of your photo. Diamonds and shape stay exactly as
+              photographed. A photo you upload for a tone always replaces the automatic one.
+            </span>
+          </label>
         </s-section>
 
         <s-section heading="Which tone shoppers see first">
