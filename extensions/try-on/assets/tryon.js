@@ -344,7 +344,7 @@
     // Knuckle spacing is close to finger width and stays steady when the finger bends.
     var knuckleGap = (dist(P(HAND.middleMcp), mcp) + dist(mcp, P(HAND.pinkyMcp))) / 2;
     var phalanx = dist(mcp, pip);
-    var fingerWidth = Math.max(knuckleGap * 0.85, phalanx * 0.36);
+    var fingerWidth = Math.max(knuckleGap * 1.0, phalanx * 0.42);
     var len = Math.max(phalanx, 1);
     // Smooth the direction as a vector so the angle never jumps at +/-180 degrees.
     var dir = smooth.point("ringDir", { x: (pip.x - mcp.x) / len, y: (pip.y - mcp.y) / len });
@@ -886,10 +886,10 @@
     // 1) The band disappears round the sides of the finger: fade it out at the finger edges.
     var fade = o.createLinearGradient(left, 0, left + fw, 0);
     fade.addColorStop(0, "rgba(0,0,0,0)");
-    fade.addColorStop(0.1, "rgba(0,0,0,0.85)");
-    fade.addColorStop(0.2, "rgba(0,0,0,1)");
-    fade.addColorStop(0.8, "rgba(0,0,0,1)");
-    fade.addColorStop(0.9, "rgba(0,0,0,0.85)");
+    fade.addColorStop(0.05, "rgba(0,0,0,0.85)");
+    fade.addColorStop(0.12, "rgba(0,0,0,1)");
+    fade.addColorStop(0.88, "rgba(0,0,0,1)");
+    fade.addColorStop(0.95, "rgba(0,0,0,0.85)");
     fade.addColorStop(1, "rgba(0,0,0,0)");
     o.globalCompositeOperation = "destination-in";
     o.fillStyle = fade;
