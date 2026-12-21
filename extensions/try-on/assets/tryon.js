@@ -20,7 +20,7 @@
   var TYPES = ["earring", "pendant", "ring"];
 
   // Hand landmark indices (MediaPipe hand model).
-  var HAND = { middleMcp: 9, ringMcp: 13, ringPip: 14, pinkyMcp: 17 };
+  var HAND = { wrist: 0, indexMcp: 5, middleMcp: 9, ringMcp: 13, ringPip: 14, pinkyMcp: 17 };
 
   // Face mesh landmark indices (MediaPipe canonical face model).
   var LM = {
@@ -119,10 +119,21 @@
   /* --------------------------------------------------------- tone choice */
 
   function availableTones(tryon) {
+    if (has3d(tryon)) {
+      // A 3D ring is coloured in the browser, so it can show every tone the shop offers for it.
+      var offered = tryon.model.tones && tryon.model.tones.length ? tryon.model.tones : TONES;
+      return TONES.filter(function (t) {
+        return offered.indexOf(t) >= 0;
+      });
+    }
     var tones = (tryon && tryon.tones) || {};
     return TONES.filter(function (t) {
       return tones[t] && tones[t].url;
     });
+  }
+
+  function has3d(tryon) {
+    return !!(tryon && tryon.type === "ring" && tryon.model && tryon.model.url);
   }
 
   /** Pick the tone that matches the shopper's selected variant (Material option). */
@@ -348,10 +359,28 @@
     var len = Math.max(phalanx, 1);
     // Smooth the direction as a vector so the angle never jumps at +/-180 degrees.
     var dir = smooth.point("ringDir", { x: (pip.x - mcp.x) / len, y: (pip.y - mcp.y) / len });
+    // For the 3D ring: finger direction with depth, and the direction out of the back of the hand.
+    var len3 = Math.max(Math.hypot(pip.x - mcp.x, pip.y - mcp.y, pip.z - mcp.z), 1);
+    var dir3 = smooth.point("ringDir3", {
+      x: (pip.x - mcp.x) / len3,
+      y: (pip.y - mcp.y) / len3,
+      z: (pip.z - mcp.z) / len3,
+    });
+    var wr = P(HAND.wrist);
+    var a = P(HAND.indexMcp);
+    var b = P(HAND.pinkyMcp);
+    var ux = a.x - wr.x, uy = a.y - wr.y, uz = a.z - wr.z;
+    var vx = b.x - wr.x, vy = b.y - wr.y, vz = b.z - wr.z;
+    var n = { x: uy * vz - uz * vy, y: uz * vx - ux * vz, z: ux * vy - uy * vx };
+    if (n.z > 0) n = { x: -n.x, y: -n.y, z: -n.z }; // show the top of the ring towards the camera
+    var nl = Math.max(Math.hypot(n.x, n.y, n.z), 1e-6);
+    var normal = smooth.point("ringNormal", { x: n.x / nl, y: n.y / nl, z: n.z / nl });
     return {
       center: smooth.point("ringPos", lerp(mcp, pip, 0.5)),
       angle: Math.atan2(dir.y, dir.x),
       fingerWidth: smooth.value("ringWidth", fingerWidth),
+      dir3: dir3,
+      normal: normal,
     };
   }
 
@@ -613,8 +642,10 @@
 
   TryOn.prototype.loadToneImage = function (tone) {
     var self = this;
+    if (this.ring3d) this.ring3d.setTone(tone);
     if (!this.images[tone]) {
-      var info = this.tryon.tones[tone];
+      var info = (this.tryon.tones || {})[tone];
+      if (!info || !info.url) return Promise.resolve(null);
       this.images[tone] = loadImage(info.url).then(function (img) {
         self.loaded[tone] = img;
         return img;
@@ -637,6 +668,7 @@
     this.setStatus("Loading try-on…");
     var prep = Promise.all([
       this.loadToneImage(this.tone),
+      this.prepare3d(),
       this.detectors
         ? Promise.resolve(this.detectors)
         : createDetectors(this.data.assets, this.type).then(function (d) {
@@ -652,6 +684,35 @@
         console.error("[Ouros Try On]", err);
         self.setStatus("Sorry, the try-on could not load. Please check your connection and try again.");
       });
+  };
+
+  /** Load the 3D ring when the product has one. Falls back to the photo overlay if 3D can't load. */
+  TryOn.prototype.prepare3d = function () {
+    var self = this;
+    if (!has3d(this.tryon) || this.ring3d) return Promise.resolve(this.ring3d);
+    if (!this.ring3dPromise) {
+      var a = this.data.assets;
+      this.ring3dPromise = import(a.ring3d)
+        .then(function (mod) {
+          return mod.createRing3D({
+            three: a.three,
+            gltfLoader: a.gltfLoader,
+            roomEnvironment: a.roomEnvironment,
+            modelUrl: self.tryon.model.url,
+          });
+        })
+        .then(function (r) {
+          self.ring3d = r;
+          r.setTone(self.tone);
+          return r;
+        })
+        .catch(function (err) {
+          console.warn("[Ouros Try On] 3D ring could not load; using the photo instead", err);
+          self.ring3dPromise = Promise.resolve(null);
+          return null;
+        });
+    }
+    return this.ring3dPromise;
   };
 
   TryOn.prototype.close = function () {
@@ -810,7 +871,16 @@
         this.lastFinger = null;
         this.smooth.reset();
       }
-      if (img && this.lastFinger) this.drawRing(ctx, img, this.lastFinger);
+      if (this.ring3d) {
+        var f = this.lastFinger;
+        var pose = f
+          ? { center: f.center, dir: f.dir3, normal: f.normal, radius: (f.fingerWidth * 0.8 * this.sizeScale) / 2 }
+          : null;
+        var layer = this.ring3d.render(w, h, pose);
+        if (pose) ctx.drawImage(layer, 0, 0, w, h);
+      } else if (img && this.lastFinger) {
+        this.drawRing(ctx, img, this.lastFinger);
+      }
       ctx.restore();
       if (live) {
         var showGuide = !this.lastFinger;

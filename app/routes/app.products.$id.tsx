@@ -6,11 +6,12 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import { removeBackground } from "../lib/cutout.server";
 import { canRecolorFrom, recolorMetal } from "../lib/recolor.server";
-import { deleteConfig, deleteFiles, getProduct, saveConfig, uploadPng } from "../lib/tryon.server";
+import { deleteConfig, deleteFiles, getProduct, saveConfig, uploadModel, uploadPng } from "../lib/tryon.server";
 import {
   DEFAULT_WIDTH_MM,
   emptyConfig,
   guessType,
+  hasTryOn,
   parseTryOnType,
   toneForMaterial,
   TONES,
@@ -20,6 +21,7 @@ import {
 } from "../lib/tryon.shared";
 
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_MODEL_BYTES = 50 * 1024 * 1024;
 const TONE_LABEL: Record<Tone, string> = { white: "White", yellow: "Yellow", rose: "Rose" };
 
 function productGid(id: string | undefined) {
@@ -53,7 +55,10 @@ export const action = async ({ request, params }: ActionFunctionArgs): Promise<A
   const result: ActionResult = { ok: true, saved: [], removed: [], errors: [], notes: [] };
 
   if (form.get("intent") === "disable") {
-    const fileIds = TONES.map((t) => product.config?.tones?.[t]?.fileId).filter(Boolean) as string[];
+    const fileIds = [
+      ...TONES.map((t) => product.config?.tones?.[t]?.fileId),
+      product.config?.model?.fileId,
+    ].filter(Boolean) as string[];
     await deleteConfig(admin, id);
     await deleteFiles(admin, fileIds).catch((e) => console.warn("[tryon] file cleanup", e));
     result.removed = [...TONES];
@@ -145,6 +150,49 @@ export const action = async ({ request, params }: ActionFunctionArgs): Promise<A
     }
   }
 
+  // Rings: optional 3D model from the CAD file.
+  if (type !== "ring" && config.model) {
+    staleFileIds.push(config.model.fileId);
+    delete config.model;
+  } else if (type === "ring") {
+    try {
+      await handleModel();
+    } catch (e) {
+      console.error("[tryon] 3D model", e);
+      result.ok = false;
+      result.errors.push(`3D model: ${(e as Error).message}`);
+    }
+  }
+
+  async function handleModel() {
+    if (form.get("remove_model") === "1" && config.model) {
+      staleFileIds.push(config.model.fileId);
+      delete config.model;
+      result.notes.push("3D model removed. The photos are used again.");
+      return;
+    }
+    const offered = TONES.filter((t) => form.get(`modelTone_${t}`) === "1");
+    const file = form.get("model_file");
+    if (file && typeof file === "object" && file.size > 0) {
+      if (!/\.glb$/i.test(file.name)) throw new Error("please upload a .glb file (export it from your CAD program as glTF Binary).");
+      if (file.size > MAX_MODEL_BYTES) throw new Error("the 3D file is larger than 50 MB. Export it with fewer details or compress it.");
+      const glb = Buffer.from(await file.arrayBuffer());
+      if (glb.subarray(0, 4).toString("ascii") !== "glTF") throw new Error("that file is not a valid .glb file.");
+      const uploaded = await uploadModel(admin, glb, `tryon-${product!.handle}.glb`, `${product!.title} – 3D try-on model`);
+      if (config.model) staleFileIds.push(config.model.fileId);
+      config.model = {
+        url: uploaded.url,
+        fileId: uploaded.fileId,
+        filename: file.name,
+        updatedAt: new Date().toISOString(),
+        tones: offered.length ? offered : [...TONES],
+      };
+      result.notes.push("3D model saved. Shoppers now see the 3D ring on their finger.");
+    } else if (config.model && offered.length) {
+      config.model = { ...config.model, tones: offered };
+    }
+  }
+
   if (form.get("autoTones") === "1") {
     try {
       await fillAutoTones();
@@ -207,7 +255,7 @@ export const action = async ({ request, params }: ActionFunctionArgs): Promise<A
     result.notes.push("You changed the jewelry type. Re-upload the photos so they are cut out for the new type.");
   }
 
-  if (Object.keys(config.tones).length) {
+  if (hasTryOn(config)) {
     await saveConfig(admin, id, config);
   } else if (product.config) {
     await deleteConfig(admin, id);
@@ -236,8 +284,11 @@ export default function ProductTryOn() {
     config?.type,
     config?.widthMm,
     TONES.map((t) => config?.tones?.[t]?.updatedAt ?? ""),
+    config?.model?.updatedAt ?? "",
+    config?.model?.tones?.join(",") ?? "",
   ]);
-  const available = TONES.filter((t) => config?.tones?.[t]?.url);
+  const model = config?.type === "ring" ? config.model : undefined;
+  const available = model?.url ? model.tones : TONES.filter((t) => config?.tones?.[t]?.url);
   const materialOption =
     product.options.find((o) => /material|metal/i.test(o.name)) ?? product.options[0];
 
@@ -325,6 +376,45 @@ export default function ProductTryOn() {
             )}
           </div>
         </s-section>
+
+        {type === "ring" && (
+          <s-section heading="3D ring (most realistic)">
+            <s-paragraph>
+              Upload the ring&apos;s 3D file made from its CAD design, as a <strong>.glb</strong> file. In Rhino or
+              MatrixGold use File → Export → glTF Binary (.glb). Shoppers then see a real 3D ring on their finger: the
+              back of the band hides behind the finger and the metal and stones catch the light as they move. The metal
+              colour is set for each tone below, so no photos are needed. Keep the model in its normal CAD position,
+              in millimetres.
+            </s-paragraph>
+            {model?.url ? (
+              <s-paragraph>
+                <s-badge tone="success">3D model in use</s-badge> {model.filename}
+              </s-paragraph>
+            ) : null}
+            <div style={{ display: "grid", gap: 10, marginTop: 8 }}>
+              <input type="file" name="model_file" accept=".glb,model/gltf-binary" />
+              <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
+                <span>Tones offered:</span>
+                {TONES.map((t) => (
+                  <label key={t} style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type="checkbox"
+                      name={`modelTone_${t}`}
+                      value="1"
+                      defaultChecked={model?.tones ? model.tones.includes(t) : true}
+                    />
+                    {TONE_LABEL[t]}
+                  </label>
+                ))}
+              </div>
+              {model?.url ? (
+                <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13 }}>
+                  <input type="checkbox" name="remove_model" value="1" /> Remove the 3D model (use the photos instead)
+                </label>
+              ) : null}
+            </div>
+          </s-section>
+        )}
 
         <s-section heading="Photos by metal tone">
           <s-paragraph>

@@ -212,6 +212,28 @@ export async function uploadPng(
   filename: string,
   alt: string,
 ): Promise<{ fileId: string; url: string }> {
+  return uploadFile(admin, png, filename, alt, "image");
+}
+
+/** Upload a ring's 3D model (GLB) to Shopify Files. */
+export async function uploadModel(
+  admin: Admin,
+  glb: Buffer,
+  filename: string,
+  alt: string,
+): Promise<{ fileId: string; url: string }> {
+  return uploadFile(admin, glb, filename, alt, "model");
+}
+
+async function uploadFile(
+  admin: Admin,
+  body: Buffer,
+  filename: string,
+  alt: string,
+  kind: "image" | "model",
+): Promise<{ fileId: string; url: string }> {
+  const mimeType = kind === "image" ? "image/png" : "model/gltf-binary";
+  const resource = kind === "image" ? "IMAGE" : "MODEL_3D";
   const staged = await gql<any>(
     admin,
     `#graphql
@@ -222,15 +244,7 @@ export async function uploadPng(
       }
     }`,
     {
-      input: [
-        {
-          filename,
-          mimeType: "image/png",
-          resource: "IMAGE",
-          httpMethod: "POST",
-          fileSize: String(png.length),
-        },
-      ],
+      input: [{ filename, mimeType, resource, httpMethod: "POST", fileSize: String(body.length) }],
     },
   );
   const stageErrors = staged.stagedUploadsCreate.userErrors;
@@ -239,7 +253,7 @@ export async function uploadPng(
 
   const form = new FormData();
   for (const p of target.parameters) form.append(p.name, p.value);
-  form.append("file", new Blob([new Uint8Array(png)], { type: "image/png" }), filename);
+  form.append("file", new Blob([new Uint8Array(body)], { type: mimeType }), filename);
   const uploadRes = await fetch(target.url, { method: "POST", body: form });
   if (!uploadRes.ok) {
     throw new Error(`Upload to Shopify failed (${uploadRes.status})`);
@@ -254,29 +268,36 @@ export async function uploadPng(
         userErrors { field message }
       }
     }`,
-    { files: [{ originalSource: target.resourceUrl, contentType: "IMAGE", alt }] },
+    { files: [{ originalSource: target.resourceUrl, contentType: resource, alt }] },
   );
   const fileErrors = created.fileCreate.userErrors;
   if (fileErrors.length) throw new Error(fileErrors.map((e: any) => e.message).join("; "));
   const fileId: string = created.fileCreate.files[0].id;
 
-  for (let attempt = 0; attempt < 30; attempt++) {
+  for (let attempt = 0; attempt < 60; attempt++) {
     const polled = await gql<any>(
       admin,
       `#graphql
       query tryOnFileStatus($id: ID!) {
         node(id: $id) {
           ... on MediaImage { fileStatus image { url } }
+          ... on Model3d { fileStatus sources { url format } }
         }
       }`,
       { id: fileId },
     );
     const node = polled.node;
-    if (node?.fileStatus === "FAILED") throw new Error("Shopify could not process the image.");
-    if (node?.image?.url) return { fileId, url: node.image.url };
+    if (node?.fileStatus === "FAILED") {
+      throw new Error(kind === "image" ? "Shopify could not process the image." : "Shopify could not process the 3D file. Check that it is a valid .glb file.");
+    }
+    if (kind === "image" && node?.image?.url) return { fileId, url: node.image.url };
+    if (kind === "model" && node?.fileStatus === "READY") {
+      const glb = (node.sources ?? []).find((s: any) => /glb/i.test(s.format) || /\.glb/i.test(s.url));
+      if (glb?.url) return { fileId, url: glb.url };
+    }
     await sleep(1000);
   }
-  throw new Error("Shopify took too long to process the image. Please try again.");
+  throw new Error("Shopify took too long to process the file. Please try again.");
 }
 
 export async function deleteFiles(admin: Admin, fileIds: string[]) {

@@ -30,6 +30,24 @@ export interface TryOnConfig {
   /** Pendants only: true when the photo already shows the chain. */
   includesChain?: boolean;
   tones: Partial<Record<Tone, ToneImage>>;
+  /** Rings only: a 3D model (GLB) made from the ring's CAD file. Shown instead of the photos. */
+  model?: RingModel;
+}
+
+export interface RingModel {
+  url: string;
+  fileId: string;
+  filename: string;
+  updatedAt: string;
+  /** Metal tones offered for this ring; the 3D metal is coloured to match. */
+  tones: Tone[];
+}
+
+/** True when a product has something to show in the try-on. */
+export function hasTryOn(config: TryOnConfig | null | undefined): boolean {
+  if (!config) return false;
+  if (config.type === "ring" && config.model?.url) return true;
+  return TONES.some((t) => config.tones?.[t]?.url);
 }
 
 export const DEFAULT_WIDTH_MM: Record<TryOnType, number> = {

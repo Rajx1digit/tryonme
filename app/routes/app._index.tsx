@@ -81,7 +81,9 @@ export default function Index() {
                     <div style={titleStyle}>{p.title}</div>
                     <div style={{ fontSize: 12, color: "#616161" }}>{p.productType || "No product type"}</div>
                   </div>
-                  {tones.length ? (
+                  {p.config?.type === "ring" && p.config.model?.url ? (
+                    <s-badge tone="success">Ring · 3D</s-badge>
+                  ) : tones.length ? (
                     <s-badge tone="success">
                       {TYPE_LABEL[p.config?.type ?? "earring"] ?? "Earring"} ·{" "}
                       {tones.map((t) => toneLabel[t]).join(", ")}
