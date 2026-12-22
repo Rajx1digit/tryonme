@@ -697,7 +697,6 @@
           return mod.createRing3D({
             three: a.three,
             gltfLoader: a.gltfLoader,
-            roomEnvironment: a.roomEnvironment,
             modelUrl: self.tryon.model.url,
           });
         })

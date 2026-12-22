@@ -7,7 +7,7 @@
  */
 
 var TONE_METAL = {
-  white: [0.86, 0.87, 0.88],
+  white: [0.95, 0.95, 0.96],
   yellow: [1.0, 0.77, 0.4],
   rose: [0.96, 0.66, 0.55],
 };
@@ -100,23 +100,54 @@ function normalizeRing(THREE, root) {
   return { object: holder, outerRadius: radius / rInner, bandWidth: ext[axis] / rInner };
 }
 
+/**
+ * A jewellery-studio light setting for reflections: a dark room with several bright soft boxes.
+ * The strong light/dark contrast is what makes polished metal look shiny and facets flash.
+ */
+function studioEnvironment(THREE) {
+  var env = new THREE.Scene();
+  var room = new THREE.Mesh(
+    new THREE.BoxGeometry(20, 20, 20),
+    new THREE.MeshBasicMaterial({ color: 0x707074, side: THREE.BackSide }),
+  );
+  env.add(room);
+  var panel = function (w, h, x, y, z, strength) {
+    var m = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+    m.color.setScalar(strength);
+    var p = new THREE.Mesh(new THREE.PlaneGeometry(w, h), m);
+    p.position.set(x, y, z);
+    p.lookAt(0, 0, 0);
+    env.add(p);
+  };
+  panel(8, 4, 0, 9, 3, 6); // big top light
+  panel(3, 8, -9, 2, 2, 4); // left strip
+  panel(3, 8, 9, 2, 2, 4); // right strip
+  // Striped lights behind the viewer: each facet catches a light or a gap, so stones flash.
+  for (var i = -3; i <= 3; i++) panel(1.3, 9, i * 2.3, 1, 9.5, i % 2 ? 6 : 3.5);
+  panel(10, 3, 0, -7, 6, 2); // floor bounce
+  panel(1.5, 1.5, 5, 6, 6, 10); // small hot spots for sparkle
+  panel(1.5, 1.5, -5, 5, 7, 10);
+  panel(1.2, 1.2, 3, -4, 8, 8);
+  panel(1.2, 1.2, -4, 7, -5, 8);
+  return env;
+}
+
 export async function createRing3D(opts) {
-  var mods = await Promise.all([import(opts.three), import(opts.gltfLoader), import(opts.roomEnvironment)]);
+  var mods = await Promise.all([import(opts.three), import(opts.gltfLoader)]);
   var THREE = mods[0];
   var GLTFLoader = mods[1].GLTFLoader;
-  var RoomEnvironment = mods[2].RoomEnvironment;
 
   var canvas = document.createElement("canvas");
   var renderer = new THREE.WebGLRenderer({ canvas: canvas, alpha: true, antialias: true, preserveDrawingBuffer: true });
   renderer.setPixelRatio(1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.05;
+  renderer.toneMappingExposure = 1.15;
   renderer.setClearColor(0x000000, 0);
 
   var scene = new THREE.Scene();
   var pmrem = new THREE.PMREMGenerator(renderer);
-  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.03).texture;
+  scene.environment = pmrem.fromScene(studioEnvironment(THREE), 0.02).texture;
   var key = new THREE.DirectionalLight(0xffffff, 1.6);
   key.position.set(0.3, 1, 1.2);
   scene.add(key);
@@ -126,16 +157,18 @@ export async function createRing3D(opts) {
   var gltf = await new GLTFLoader().loadAsync(opts.modelUrl);
   var ring = normalizeRing(THREE, gltf.scene);
 
-  var metalMat = new THREE.MeshPhysicalMaterial({ metalness: 1, roughness: 0.16, envMapIntensity: 1.25 });
+  var metalMat = new THREE.MeshPhysicalMaterial({ metalness: 1, roughness: 0.09, envMapIntensity: 1.4 });
   // Stones: a mirror-like, faintly cool surface. With the studio reflections this gives each facet
   // its own light or dark flash, which reads as a cut diamond far better than plain white.
   var stoneMat = new THREE.MeshPhysicalMaterial({
-    color: 0xf4f8ff,
-    metalness: 0.92,
+    color: 0xffffff,
+    metalness: 0.45,
     roughness: 0.02,
-    clearcoat: 1,
-    clearcoatRoughness: 0,
-    envMapIntensity: 2.2,
+    envMapIntensity: 2.4,
+    // A thin rainbow film stands in for the "fire" (colour flashes) of a cut diamond.
+    iridescence: 0.7,
+    iridescenceIOR: 1.8,
+    iridescenceThicknessRange: [250, 700],
     flatShading: true,
   });
   ring.object.traverse(function (o) {
