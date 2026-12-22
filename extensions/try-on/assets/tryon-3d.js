@@ -205,7 +205,7 @@ function diamondMaterial(THREE, envCube) {
       "  }",
       "  vec3 c = mix(col, refl, fres);",
       // lift the darks a little: a real stone is never fully black, it picks up the skin and metal
-      "  c = c * 0.85 + vec3(0.16);",
+      "  c = c * 0.8 + vec3(0.26);",
       "  c *= exposure;",
       "  gl_FragColor = vec4(c, 1.0);",
       "  #include <tonemapping_fragment>",
@@ -255,11 +255,30 @@ export async function createRing3D(opts) {
   });
 
   // Invisible finger: writes depth only, so the back of the ring disappears behind it.
-  var finger = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.97, 0.97, 8, 40, 1, true),
-    new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide }),
-  );
-  finger.renderOrder = -1;
+  // Inside the ring the finger fits the band; on both sides of the ring the flesh is as thick as
+  // the band itself, which hides the back of the band when the hand is seen at an angle.
+  var hideMat = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+  var outer = Math.min(ring.outerRadius * 1.08, 1.4);
+  var half = Math.max(ring.bandWidth / 2, 0.05);
+  var finger = new THREE.Group();
+  var inside = new THREE.Mesh(new THREE.CylinderGeometry(0.97, 0.97, half * 2 + 0.02, 40, 1, false), hideMat);
+  // Only the far half (away from the camera), so the stone and its setting are never cut.
+  var backHalf = function () {
+    return new THREE.CylinderGeometry(outer, outer, 8, 40, 1, false, Math.PI / 2 - 0.3, Math.PI + 0.6);
+  };
+  var tipSide = new THREE.Mesh(backHalf(), hideMat);
+  tipSide.position.y = half + 4;
+  var handSide = new THREE.Mesh(backHalf(), hideMat);
+  handSide.position.y = -half - 4;
+  // The finger itself continues on both sides of the ring at about the inside size of the band.
+  var tipCore = new THREE.Mesh(new THREE.CylinderGeometry(0.99, 0.99, 8, 40, 1, false), hideMat);
+  tipCore.position.y = half + 4;
+  var handCore = new THREE.Mesh(new THREE.CylinderGeometry(0.99, 0.99, 8, 40, 1, false), hideMat);
+  handCore.position.y = -half - 4;
+  [inside, tipSide, handSide, tipCore, handCore].forEach(function (m) {
+    m.renderOrder = -1;
+    finger.add(m);
+  });
 
   var pivot = new THREE.Group();
   pivot.add(finger);

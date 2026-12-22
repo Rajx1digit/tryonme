@@ -998,7 +998,7 @@
       Math.round(Math.min(1, tint[1] * 0.6) * 255) +
       "," +
       Math.round(Math.min(1, tint[2] * 0.6) * 255) +
-      ",0.18)";
+      ",0.07)";
     t.fillRect(0, 0, w, h);
     // Depth: the band turns away from the camera towards the sides of the finger and gets darker
     // there, like real metal curving round a finger.
