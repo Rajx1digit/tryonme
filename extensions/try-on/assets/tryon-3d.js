@@ -205,7 +205,7 @@ function diamondMaterial(THREE, envCube) {
       "  }",
       "  vec3 c = mix(col, refl, fres);",
       // lift the darks a little: a real stone is never fully black, it picks up the skin and metal
-      "  c = c * 0.75 + vec3(0.32);",
+      "  c = c * 0.85 + vec3(0.16);",
       "  c *= exposure;",
       "  gl_FragColor = vec4(c, 1.0);",
       "  #include <tonemapping_fragment>",

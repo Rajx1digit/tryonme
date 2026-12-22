@@ -959,7 +959,7 @@
       var avg = (m[0] + m[1] + m[2]) / 3 || 1;
       var next = {
         // Average skin in good light is about 0.55 bright; follow the room, within limits.
-        exposure: Math.min(1.25, Math.max(0.6, lum / 0.55)),
+        exposure: Math.min(1.05, Math.max(0.6, lum / 0.6)),
         tint: [m[0] / avg, m[1] / avg, m[2] / avg],
       };
       var prev = this.light;
@@ -1000,6 +1000,24 @@
       Math.round(Math.min(1, tint[2] * 0.6) * 255) +
       ",0.18)";
     t.fillRect(0, 0, w, h);
+    // Depth: the band turns away from the camera towards the sides of the finger and gets darker
+    // there, like real metal curving round a finger.
+    var ax = Math.cos(finger.angle + Math.PI / 2);
+    var ay = Math.sin(finger.angle + Math.PI / 2);
+    var half = fw * 0.55;
+    var g = t.createLinearGradient(
+      finger.center.x - ax * half,
+      finger.center.y - ay * half,
+      finger.center.x + ax * half,
+      finger.center.y + ay * half,
+    );
+    g.addColorStop(0, "rgba(20,14,10,0.55)");
+    g.addColorStop(0.22, "rgba(20,14,10,0.18)");
+    g.addColorStop(0.5, "rgba(20,14,10,0)");
+    g.addColorStop(0.78, "rgba(20,14,10,0.18)");
+    g.addColorStop(1, "rgba(20,14,10,0.55)");
+    t.fillStyle = g;
+    t.fillRect(0, 0, w, h);
     t.globalCompositeOperation = "source-over";
 
     if (canFilter) {
@@ -1012,7 +1030,7 @@
     }
     ctx.save();
     // Match the camera: a touch of softness so the ring isn't sharper than the skin around it.
-    if (canFilter) ctx.filter = "blur(" + Math.max(0.35, w / 2200).toFixed(2) + "px)";
+    if (canFilter) ctx.filter = "blur(" + Math.max(0.3, w / 3000).toFixed(2) + "px) contrast(1.12)";
     ctx.drawImage(tmp, 0, 0);
     ctx.restore();
   };
