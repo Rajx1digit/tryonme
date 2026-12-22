@@ -875,8 +875,9 @@
         var pose = f
           ? { center: f.center, dir: f.dir3, normal: f.normal, radius: (f.fingerWidth * 0.8 * this.sizeScale) / 2 }
           : null;
+        if (pose) this.matchLighting(source, f);
         var layer = this.ring3d.render(w, h, pose);
-        if (pose) ctx.drawImage(layer, 0, 0, w, h);
+        if (pose) this.composite3d(ctx, layer, w, h, f);
       } else if (img && this.lastFinger) {
         this.drawRing(ctx, img, this.lastFinger);
       }
@@ -929,6 +930,91 @@
     };
     drawOne(face.lobeA, false, face.alphaA);
     drawOne(face.lobeB, true, face.alphaB);
+  };
+
+  /**
+   * Measure the light on the skin around the ring (every few frames) so the 3D ring can be made
+   * as bright, and tinted like, the camera picture.
+   */
+  TryOn.prototype.matchLighting = function (source, finger) {
+    this.lightFrame = (this.lightFrame || 0) + 1;
+    if (this.light && this.lightFrame % 8 !== 1) return;
+    var c = this.lightCanvas || (this.lightCanvas = document.createElement("canvas"));
+    c.width = 12;
+    c.height = 12;
+    var g = c.getContext("2d", { willReadFrequently: true });
+    var r = finger.fingerWidth * 1.6;
+    try {
+      g.drawImage(source, finger.center.x - r, finger.center.y - r, r * 2, r * 2, 0, 0, 12, 12);
+      var d = g.getImageData(0, 0, 12, 12).data;
+      var sum = [0, 0, 0];
+      for (var i = 0; i < d.length; i += 4) {
+        sum[0] += d[i];
+        sum[1] += d[i + 1];
+        sum[2] += d[i + 2];
+      }
+      var n = d.length / 4;
+      var m = [sum[0] / n / 255, sum[1] / n / 255, sum[2] / n / 255];
+      var lum = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+      var avg = (m[0] + m[1] + m[2]) / 3 || 1;
+      var next = {
+        // Average skin in good light is about 0.55 bright; follow the room, within limits.
+        exposure: Math.min(1.25, Math.max(0.6, lum / 0.55)),
+        tint: [m[0] / avg, m[1] / avg, m[2] / avg],
+      };
+      var prev = this.light;
+      var k = prev ? 0.3 : 1;
+      this.light = prev
+        ? {
+            exposure: prev.exposure + (next.exposure - prev.exposure) * k,
+            tint: prev.tint.map(function (t, j) {
+              return t + (next.tint[j] - t) * k;
+            }),
+          }
+        : next;
+      this.ring3d.setExposure(this.light.exposure);
+    } catch (e) {
+      this.light = { exposure: 1, tint: [1, 1, 1] };
+    }
+  };
+
+  /** Draw the 3D ring like it is in the photo: shadow on the skin, room colour, camera softness. */
+  TryOn.prototype.composite3d = function (ctx, layer, w, h, finger) {
+    var fw = finger.fingerWidth;
+    var canFilter = "filter" in ctx;
+    var tmp = this.tintCanvas || (this.tintCanvas = document.createElement("canvas"));
+    if (tmp.width !== w) tmp.width = w;
+    if (tmp.height !== h) tmp.height = h;
+    var t = tmp.getContext("2d");
+    t.globalCompositeOperation = "copy";
+    t.drawImage(layer, 0, 0);
+    // Take on a little of the room's colour (warm lamps, cool daylight...).
+    var tint = (this.light && this.light.tint) || [1, 1, 1];
+    t.globalCompositeOperation = "source-atop";
+    t.fillStyle =
+      "rgba(" +
+      Math.round(Math.min(1, tint[0] * 0.6) * 255) +
+      "," +
+      Math.round(Math.min(1, tint[1] * 0.6) * 255) +
+      "," +
+      Math.round(Math.min(1, tint[2] * 0.6) * 255) +
+      ",0.18)";
+    t.fillRect(0, 0, w, h);
+    t.globalCompositeOperation = "source-over";
+
+    if (canFilter) {
+      // Soft contact shadow just below the band.
+      ctx.save();
+      ctx.filter = "blur(" + Math.max(1, fw * 0.07).toFixed(1) + "px) brightness(0)";
+      ctx.globalAlpha = 0.38;
+      ctx.drawImage(tmp, 0, fw * 0.07);
+      ctx.restore();
+    }
+    ctx.save();
+    // Match the camera: a touch of softness so the ring isn't sharper than the skin around it.
+    if (canFilter) ctx.filter = "blur(" + Math.max(0.35, w / 2200).toFixed(2) + "px)";
+    ctx.drawImage(tmp, 0, 0);
+    ctx.restore();
   };
 
   TryOn.prototype.drawRing = function (ctx, img, finger) {

@@ -132,6 +132,89 @@ function studioEnvironment(THREE) {
   return env;
 }
 
+/** For the stones: a dark room full of small bright lights, so every facet is either dark or flashing. */
+function sparkleEnvironment(THREE) {
+  var env = new THREE.Scene();
+  env.add(
+    new THREE.Mesh(
+      new THREE.BoxGeometry(20, 20, 20),
+      new THREE.MeshBasicMaterial({ color: 0x1a1a1e, side: THREE.BackSide }),
+    ),
+  );
+  var seed = 7;
+  var rnd = function () {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  };
+  for (var i = 0; i < 46; i++) {
+    var m = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+    m.color.setScalar(3 + rnd() * 9);
+    var size = 0.8 + rnd() * 2.2;
+    var p = new THREE.Mesh(new THREE.PlaneGeometry(size, size * (0.5 + rnd())), m);
+    var th = rnd() * Math.PI * 2;
+    var z = rnd() * 1.6 - 0.5; // more lights on the viewer's side and above
+    var rr = Math.sqrt(Math.max(0, 1 - z * z));
+    p.position.set(Math.cos(th) * rr * 9, Math.sin(th) * rr * 9 + 2, z * 9);
+    p.lookAt(0, 0, 0);
+    env.add(p);
+  }
+  return env;
+}
+
+function diamondMaterial(THREE, envCube) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      envMap: { value: envCube },
+      exposure: { value: 1 },
+      viewDir: { value: new THREE.Vector3(0, 0, -1) },
+    },
+    vertexShader: [
+      "varying vec3 vWorld;",
+      "void main() {",
+      "  vec4 w = modelMatrix * vec4(position, 1.0);",
+      "  vWorld = w.xyz;",
+      "  gl_Position = projectionMatrix * viewMatrix * w;",
+      "}",
+    ].join("\n"),
+    fragmentShader: [
+      "uniform samplerCube envMap;",
+      "uniform float exposure;",
+      "uniform vec3 viewDir;",
+      "varying vec3 vWorld;",
+      "float hash(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }",
+      "vec3 envAt(vec3 d) { return textureCube(envMap, d).rgb; }",
+      "void main() {",
+      // facet normal from screen derivatives: every facet is perfectly flat, like a cut stone
+      "  vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld)));",
+      "  vec3 v = normalize(viewDir);",
+      "  if (dot(n, v) > 0.0) n = -n;",
+      "  float cosT = clamp(dot(-v, n), 0.0, 1.0);",
+      "  float fres = 0.17 + 0.83 * pow(1.0 - cosT, 5.0);",
+      "  vec3 refl = envAt(reflect(v, n));",
+      // a fixed per-facet tilt stands in for the many inner pavilion facets
+      "  vec3 h = vec3(hash(floor(n * 23.0)), hash(floor(n * 23.0) + 7.1), hash(floor(n * 23.0) + 3.7)) - 0.5;",
+      "  vec3 back = normalize(-n + h * 1.4);",
+      "  vec3 col;",
+      "  vec3 iors = vec3(2.40, 2.42, 2.45);",
+      "  for (int i = 0; i < 3; i++) {",
+      "    vec3 r = refract(v, n, 1.0 / iors[i]);",
+      "    r = reflect(r, back);",
+      "    vec3 outDir = refract(r, -n, iors[i]);",
+      "    if (dot(outDir, outDir) < 0.01) outDir = reflect(r, -n);",
+      "    col[i] = envAt(outDir)[i];",
+      "  }",
+      "  vec3 c = mix(col, refl, fres);",
+      // lift the darks a little: a real stone is never fully black, it picks up the skin and metal
+      "  c = c * 0.75 + vec3(0.32);",
+      "  c *= exposure;",
+      "  gl_FragColor = vec4(c, 1.0);",
+      "  #include <tonemapping_fragment>",
+      "  #include <colorspace_fragment>",
+      "}",
+    ].join("\n"),
+  });
+}
+
 export async function createRing3D(opts) {
   var mods = await Promise.all([import(opts.three), import(opts.gltfLoader)]);
   var THREE = mods[0];
@@ -158,19 +241,12 @@ export async function createRing3D(opts) {
   var ring = normalizeRing(THREE, gltf.scene);
 
   var metalMat = new THREE.MeshPhysicalMaterial({ metalness: 1, roughness: 0.09, envMapIntensity: 1.4 });
-  // Stones: a mirror-like, faintly cool surface. With the studio reflections this gives each facet
-  // its own light or dark flash, which reads as a cut diamond far better than plain white.
-  var stoneMat = new THREE.MeshPhysicalMaterial({
-    color: 0xffffff,
-    metalness: 0.45,
-    roughness: 0.02,
-    envMapIntensity: 2.4,
-    // A thin rainbow film stands in for the "fire" (colour flashes) of a cut diamond.
-    iridescence: 0.7,
-    iridescenceIOR: 1.8,
-    iridescenceThicknessRange: [250, 700],
-    flatShading: true,
-  });
+  // Stones: a diamond shader. Light enters each facet, bends (index 2.42), bounces inside and leaves
+  // through another facet, so facets go bright or dark and red/green/blue split slightly ("fire").
+  var envScene = sparkleEnvironment(THREE);
+  var cubeTarget = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType });
+  new THREE.CubeCamera(0.1, 100, cubeTarget).update(renderer, envScene);
+  var stoneMat = diamondMaterial(THREE, cubeTarget.texture);
   ring.object.traverse(function (o) {
     if (!o.isMesh) return;
     var name = (o.name || "") + " " + ((o.material && o.material.name) || "");
@@ -206,6 +282,10 @@ export async function createRing3D(opts) {
      * pose: { center: {x,y}, dir: {x,y,z} along the finger, normal: {x,y,z} out of the back of the hand,
      *         radius: finger radius in pixels }  (image pixels, y down, z towards the camera = smaller)
      */
+    /** Follow the brightness of the camera picture (1 = normal), so the ring isn't lit like a studio in a dim room. */
+    setExposure: function (k) {
+      renderer.toneMappingExposure = 1.15 * k;
+    },
     render: function (w, h, pose) {
       if (canvas.width !== w || canvas.height !== h) renderer.setSize(w, h, false);
       camera.left = 0;
