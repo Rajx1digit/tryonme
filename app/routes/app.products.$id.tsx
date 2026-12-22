@@ -174,7 +174,7 @@ export const action = async ({ request, params }: ActionFunctionArgs): Promise<A
     const offered = TONES.filter((t) => form.get(`modelTone_${t}`) === "1");
     const file = form.get("model_file");
     if (file && typeof file === "object" && file.size > 0) {
-      if (!/\.glb$/i.test(file.name)) throw new Error("please upload a .glb file (export it from your CAD program as glTF Binary).");
+      if (!/\.glb$/i.test(file.name)) throw new Error("the 3D file was not converted. Choose it again and wait for “Converted” before saving.");
       if (file.size > MAX_MODEL_BYTES) throw new Error("the 3D file is larger than 50 MB. Export it with fewer details or compress it.");
       const glb = Buffer.from(await file.arrayBuffer());
       if (glb.subarray(0, 4).toString("ascii") !== "glTF") throw new Error("that file is not a valid .glb file.");
@@ -380,8 +380,8 @@ export default function ProductTryOn() {
         {type === "ring" && (
           <s-section heading="3D ring (most realistic)">
             <s-paragraph>
-              Upload the ring&apos;s 3D file made from its CAD design, as a <strong>.glb</strong> file. In Rhino or
-              MatrixGold use File → Export → glTF Binary (.glb). Shoppers then see a real 3D ring on their finger: the
+              Upload the ring&apos;s 3D file made from its CAD design: <strong>.obj, .fbx, .stl or .glb</strong>. It
+              is converted automatically. Shoppers then see a real 3D ring on their finger: the
               back of the band hides behind the finger and the metal and stones catch the light as they move. The metal
               colour is set for each tone below, so no photos are needed. Keep the model in its normal CAD position,
               in millimetres.
@@ -392,7 +392,7 @@ export default function ProductTryOn() {
               </s-paragraph>
             ) : null}
             <div style={{ display: "grid", gap: 10, marginTop: 8 }}>
-              <input type="file" name="model_file" accept=".glb,model/gltf-binary" />
+              <ModelFileInput />
               <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
                 <span>Tones offered:</span>
                 {TONES.map((t) => (
@@ -486,6 +486,45 @@ export default function ProductTryOn() {
         </div>
       </fetcher.Form>
     </s-page>
+  );
+}
+
+/** File picker for the ring's 3D file. OBJ / FBX / STL / glTF are turned into GLB in the browser. */
+function ModelFileInput() {
+  const [state, setState] = useState<{ busy: boolean; message: string; error: boolean }>({
+    busy: false,
+    message: "",
+    error: false,
+  });
+  const onChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return setState({ busy: false, message: "", error: false });
+    const { convertToGlb, modelExtension } = await import("../lib/model-convert.client");
+    if (modelExtension(file.name) === "glb") {
+      return setState({ busy: false, message: `${file.name} is ready. Click Save.`, error: false });
+    }
+    setState({ busy: true, message: `Converting ${file.name}…`, error: false });
+    try {
+      const glb = await convertToGlb(file);
+      const dt = new DataTransfer();
+      dt.items.add(glb);
+      input.files = dt.files;
+      const mb = (glb.size / 1024 / 1024).toFixed(1);
+      setState({ busy: false, message: `Converted to ${glb.name} (${mb} MB). Click Save.`, error: false });
+    } catch (err) {
+      console.error("[tryon] convert", err);
+      input.value = "";
+      setState({ busy: false, message: `Could not read that file: ${(err as Error).message}`, error: true });
+    }
+  };
+  return (
+    <div style={{ display: "grid", gap: 4 }}>
+      <input type="file" name="model_file" accept=".glb,.gltf,.obj,.fbx,.stl" onChange={onChange} />
+      {state.message ? (
+        <span style={{ fontSize: 13, color: state.error ? "#8e1f0b" : "#616161" }}>{state.message}</span>
+      ) : null}
+    </div>
   );
 }
 
