@@ -127,15 +127,16 @@ export async function createRing3D(opts) {
   var ring = normalizeRing(THREE, gltf.scene);
 
   var metalMat = new THREE.MeshPhysicalMaterial({ metalness: 1, roughness: 0.16, envMapIntensity: 1.25 });
+  // Stones: a mirror-like, faintly cool surface. With the studio reflections this gives each facet
+  // its own light or dark flash, which reads as a cut diamond far better than plain white.
   var stoneMat = new THREE.MeshPhysicalMaterial({
-    color: 0xffffff,
-    metalness: 0,
-    roughness: 0,
-    ior: 2.42,
-    specularIntensity: 1,
+    color: 0xf4f8ff,
+    metalness: 0.92,
+    roughness: 0.02,
     clearcoat: 1,
     clearcoatRoughness: 0,
-    envMapIntensity: 3,
+    envMapIntensity: 2.2,
+    flatShading: true,
   });
   ring.object.traverse(function (o) {
     if (!o.isMesh) return;

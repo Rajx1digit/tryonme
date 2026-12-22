@@ -41,12 +41,23 @@ export async function convertToGlb(file: File): Promise<File> {
     root = gltf.scene;
   }
 
-  // Keep only shapes and names.
+  // Keep only shapes and names, and share corner points between faces: CAD exports repeat every
+  // corner for every face, which makes the file several times bigger than it needs to be.
+  const { mergeVertices } = await import("three/examples/jsm/utils/BufferGeometryUtils.js");
   let meshes = 0;
   root.traverse((o) => {
     const mesh = o as import("three").Mesh;
     if (!mesh.isMesh) return;
     meshes++;
+    let geo = mesh.geometry;
+    for (const name of Object.keys(geo.attributes)) {
+      if (name !== "position" && name !== "normal") geo.deleteAttribute(name);
+    }
+    if (!geo.attributes.normal) geo.computeVertexNormals();
+    // Rounding to 1/1000 of a model unit lets matching corners merge; edges stay sharp
+    // because corners with different normals are kept apart.
+    geo = mergeVertices(geo, 1e-4);
+    mesh.geometry = geo;
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const plain = mats.map((m) => new THREE.MeshStandardMaterial({ name: m?.name || mesh.name || "Metal" }));
     mesh.material = Array.isArray(mesh.material) ? plain : plain[0];
